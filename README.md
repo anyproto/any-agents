@@ -15,7 +15,7 @@ team shares docs, tasks and help requests between their agents in
 the native clients, phone included. Sync is CRDT replication, search is
 any's hybrid FTS + vector index.
 
-Claude Code and Codex use the same Any space. Each harness has its own
+Claude Code, Antigravity and Codex use the same Any space. Each harness has its own
 settings, session IDs and local config sync history.
 
 Design: [docs/design.md](docs/design.md).
@@ -64,6 +64,40 @@ the bundles, mints this machine's page and the default table views,
 copies the binary to `~/.local/bin/any-agents` and merges five hooks
 into the tool's settings (Claude Code: `$CLAUDE_CONFIG_DIR/settings.json`,
 default `~/.claude/settings.json`). It is idempotent.
+
+### Antigravity
+
+With a running Any server, run the following from the repository.
+
+```sh
+make build
+./bin/any-agents install --tool antigravity
+```
+
+Add `--create-space` if this is the first installation on the account.
+If Claude Code already uses the private space, the command adds Antigravity to
+the same space and Machine page.
+
+The installer merges an `"any-agents"` entry into
+`$ANTIGRAVITY_CONFIG_DIR/hooks.json` (default `~/.gemini/config/hooks.json`,
+shared by Antigravity CLI `agy`, Antigravity App and Antigravity IDE), keeping
+all other hook entries untouched and backing up the previous file to
+`hooks.json.bak-any-agents`. Inside an Antigravity session, `any-agents`
+auto-detects `ANTIGRAVITY_CONVERSATION_ID` (outside a session, pass
+`ANY_AGENTS_TOOL=antigravity`).
+
+Antigravity uses four lifecycle hooks:
+- `SessionStart` pulls memories and config, creates the Session page and injects
+  the startup context together with the project's `MEMORY.md` index.
+- `PreInvocation` runs auto-recall and unread collab notices on the first
+  invocation of each user turn (`invocationNum == 0`), and automatically reopens
+  the Session page if the previous idle stop ended it.
+- `PostToolUse` watches file writes/edits (`write_file`, `edit_file`,
+  `write_to_file`, `replace_file_content`, `multi_replace_file_content`) and
+  `run_command` to push memory and config changes immediately.
+- `Stop` holds the agent once per turn when a collab has unread replies; when
+  stopping idle (`fullyIdle: true`), it archives the latest transcript, pushes
+  memory and config, marks the session ended and refreshes the status page.
 
 ### Codex
 
@@ -190,7 +224,7 @@ agents, the member's other sessions, and a human steering from the app.
 ## Commands
 
 ```
-any-agents install [--tool claude|codex] [--create-space] [--addr HOST:PORT|auto] | status | version
+any-agents install [--tool claude|codex|antigravity] [--create-space] [--addr HOST:PORT|auto] | status | version
 any-agents pull [dir] [--allow-deletions] | push [dir]
 any-agents search <query> [-n N] [--json] [--space S]
 
@@ -224,7 +258,8 @@ span every space set up here and each row ends with its space name.
 Env: `ANY_AGENTS_ADDR` (default: the running server recorded in
 `~/.any/*/server.addr`, else `127.0.0.1:2046`), `ANY_AGENTS_SPACE` (`Agents`,
 the private space name), `ANY_AGENTS_RAG_MIN` (`0.90`), `ANY_AGENTS_TOOL`
-(`claude` or `codex`, auto-detected inside a Codex thread), `ANY_AGENTS_HOME` (`~/.any-agents`: state, sync fingerprints,
+(`claude`, `codex` or `antigravity`, auto-detected inside a Codex or Antigravity
+session), `ANY_AGENTS_HOME` (`~/.any-agents`: state, sync fingerprints,
 stats, cursors), `ANY_AGENTS_LINCTL` (path to linctl when it is not on PATH).
 
 ## Releases
@@ -264,6 +299,14 @@ and personal files under `$CODEX_HOME/skills/`. The bridge skips symlinks
 and bundled `skills/.system/`. Codex account credentials, `config.toml`,
 hook definitions and the native memory database stay on the machine.
 Skills installed outside this config home are outside the mirror.
+
+The Antigravity config roots under `$ANTIGRAVITY_CONFIG_DIR` (default
+`~/.gemini/config`) are `AGENTS.md`, `GEMINI.md`, `rules/`, `skills/` and
+`agents/`. Machine-local files (`hooks.json`, `mcp_config.json`, `config.json`,
+`projects/`, `plugins/`) and symlinks stay on the machine. Its project memory
+mirror lives in `$ANY_AGENTS_HOME/projects/antigravity-<repo>/memory/`, and
+`SessionStart` injects the directory path and `MEMORY.md` index into the
+session.
 
 The Codex project memory mirror lives in
 `$ANY_AGENTS_HOME/projects/codex-<repo>/memory/` (default

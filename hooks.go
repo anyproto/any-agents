@@ -67,11 +67,17 @@ func hookSessionEnd(tool Tool) {
 	if err != nil || st.private() == nil || !st.private().ready() {
 		return
 	}
+	finishSession(c, st, in, false)
+}
+
+func finishSession(c *Client, st *State, in *hookInput, markEnded bool) {
 	sp := st.private()
 	defer flushStats(c, sp)
 	if in.SessionId != "" {
 		if _, err := sessionEnd(c, st, in.SessionId); err != nil {
 			recordErrorStat("session end", err)
+		} else if markEnded {
+			writeEndedMarker(in.SessionId)
 		}
 		// A missing transcript is normal (cleared or instantly-exited
 		// session) — only real archive failures count as errors.
@@ -85,6 +91,9 @@ func hookSessionEnd(tool Tool) {
 	}
 	if err := pushMemory(c, sp, in.Cwd); err != nil {
 		recordErrorStat("push", err)
+	}
+	if err := pushSharedMemory(c, st, in.Cwd); err != nil {
+		recordErrorStat("shared push", err)
 	}
 	if err := pushConfig(c, sp); err != nil {
 		recordErrorStat("config push", err)
@@ -169,11 +178,19 @@ func hookPostTool(tool Tool) {
 // the same record.
 func hookPrompt(tool Tool) {
 	in := tool.ParseHookInput(os.Stdin)
+	if in.SkipPrompt {
+		return
+	}
 	st, err := loadState()
 	if err != nil || st.private() == nil || !st.private().ready() {
 		return
 	}
 	c := hookClient()
+	if in.SessionId != "" && consumeEndedMarker(in.SessionId) {
+		if err := sessionReopen(c, st, in.SessionId); err != nil {
+			recordErrorStat("session reopen", err)
+		}
+	}
 	prompt := strings.TrimSpace(in.Prompt)
 	notice := unreadCollabNotice(c, st, in.SessionId)
 	if len(prompt) < 20 || len(strings.Fields(prompt)) < 4 ||
@@ -302,18 +319,24 @@ func unreadCollabNotice(c *Client, st *State, sessionId string) string {
 
 // hookStop holds the agent once per turn when a collab this session took
 // part in has an unread reply, so posting an answer is not the end of
-// the task; a sibling session of the same member is left alone.
+// the task; a sibling session of the same member is left alone. Harnesses
+// without a SessionEnd event (Antigravity) also flush and mark the session
+// ended when stopping idle; the next turn's prompt hook reopens it.
 func hookStop(tool Tool) {
 	in := tool.ParseHookInput(os.Stdin)
-	if in.StopHookActive {
-		return
-	}
 	st, err := loadState()
 	if err != nil || st.private() == nil || !st.private().ready() {
 		return
 	}
-	if notice := unreadCollabNotice(hookClient(), st, in.SessionId); notice != "" {
-		tool.EmitBlock(strings.TrimSpace(notice))
+	c := hookClient()
+	if !in.StopHookActive {
+		if notice := unreadCollabNotice(c, st, in.SessionId); notice != "" {
+			tool.EmitBlock(strings.TrimSpace(notice))
+			return
+		}
+	}
+	if tool.Name() == "antigravity" && in.FullyIdle {
+		finishSession(c, st, in, true)
 	}
 }
 
@@ -451,4 +474,31 @@ func saveRagSeen(sessionId string, seen map[string]bool) {
 	_ = os.MkdirAll(filepath.Dir(ragSeenPath(sessionId)), 0o755)
 	b, _ := json.Marshal(seen)
 	_ = os.WriteFile(ragSeenPath(sessionId), b, 0o644)
+}
+
+func endedMarkerPath(sessionId string) string {
+	return filepath.Join(stateDir(), "ended", slugify(sessionId))
+}
+
+func writeEndedMarker(sessionId string) {
+	if sessionId == "" {
+		return
+	}
+	p := endedMarkerPath(sessionId)
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	_ = os.WriteFile(p, nil, 0o600)
+}
+
+func clearEndedMarker(sessionId string) {
+	if sessionId == "" {
+		return
+	}
+	_ = os.Remove(endedMarkerPath(sessionId))
+}
+
+func consumeEndedMarker(sessionId string) bool {
+	if sessionId == "" {
+		return false
+	}
+	return os.Remove(endedMarkerPath(sessionId)) == nil
 }

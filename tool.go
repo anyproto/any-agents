@@ -32,23 +32,29 @@ type Tool interface {
 }
 
 var tools = map[string]func() Tool{
-	"claude": func() Tool { return &claudeTool{} },
-	"codex":  func() Tool { return &codexTool{} },
+	"claude":      func() Tool { return &claudeTool{} },
+	"codex":       func() Tool { return &codexTool{} },
+	"antigravity": func() Tool { return &antigravityTool{} },
 }
 
-// An explicit selection wins. Commands run inside Codex pick its thread,
-// even if another harness has opened a session more recently.
+// An explicit selection wins. Commands run inside a harness pick its
+// active session, even if another harness opened a session more recently.
 func currentTool() Tool {
 	name := os.Getenv("ANY_AGENTS_TOOL")
-	if name == "" && os.Getenv("CODEX_THREAD_ID") != "" && os.Getenv("CLAUDE_CODE_SESSION_ID") == "" {
-		name = "codex"
+	if name == "" && os.Getenv("CLAUDE_CODE_SESSION_ID") == "" {
+		switch {
+		case os.Getenv("CODEX_THREAD_ID") != "":
+			name = "codex"
+		case os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != "" || os.Getenv("ANTIGRAVITY_AGENT") != "":
+			name = "antigravity"
+		}
 	}
 	if name == "" {
 		name = "claude"
 	}
 	mk := tools[name]
 	if mk == nil {
-		fatal(fmt.Errorf("unknown tool %q (known: claude, codex)", name))
+		fatal(fmt.Errorf("unknown tool %q (known: claude, codex, antigravity)", name))
 	}
 	return mk()
 }
@@ -65,6 +71,8 @@ type hookInput struct {
 	Command        string // shell-tool commands
 	Prompt         string
 	StopHookActive bool // a Stop hook already held this turn once
+	SkipPrompt     bool // harness fired prompt hook mid-turn (e.g. PreInvocation after tool calls)
+	FullyIdle      bool // Stop hook: all background tasks are done
 }
 
 // --- Claude Code ---
