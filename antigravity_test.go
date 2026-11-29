@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAntigravityInstallMergesOnlyItsEntry(t *testing.T) {
@@ -351,5 +352,27 @@ func TestReadMemoryIndexAndEndedSessionMarker(t *testing.T) {
 	clearEndedMarker(sid)
 	if loadEndedSession(sid) != nil {
 		t.Fatal("cleared marker should be removed")
+	}
+
+	// Stale caught-up markers older than endedRetention are pruned by flushPendingTranscripts.
+	const staleSid = "stale-ended-session"
+	transcript := filepath.Join(t.TempDir(), "t.jsonl")
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveEndedSession(&endedSession{
+		SessionId:      staleSid,
+		Ended:          true,
+		TranscriptPath: transcript,
+		UploadedAt:     time.Now().Add(-8 * 24 * time.Hour).Unix(),
+		UploadedMtime:  fi.ModTime().UnixNano(),
+	})
+	flushPendingTranscripts(nil, nil, "other-session")
+	if loadEndedSession(staleSid) != nil {
+		t.Fatal("stale caught-up marker was not pruned")
 	}
 }

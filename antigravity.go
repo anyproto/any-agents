@@ -93,7 +93,9 @@ func (*antigravityTool) ParseHookInput(r io.Reader) *hookInput {
 	// Antigravity subagents fire SessionStart, PreInvocation and Stop under
 	// their own conversationId. Match both explicit parent/root linkage and
 	// agy 1.5.20's current payload where those fields are omitted and
-	// subagents carry an explicit empty lastUserInput.
+	// subagents carry an explicit empty lastUserInput. (Trade-off: a top-level
+	// conversation whose first message has no text, e.g. image-only, is also
+	// skipped until agy populates parentConversationId.)
 	subagent := in.ParentConversationId != "" ||
 		(in.RootConversationId != "" && in.RootConversationId != in.ConversationId) ||
 		(in.LastUserInput != nil && *in.LastUserInput == "")

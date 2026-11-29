@@ -533,7 +533,10 @@ func saveRagSeen(sessionId string, seen map[string]bool) {
 	_ = os.WriteFile(ragSeenPath(sessionId), b, 0o644)
 }
 
-const transcriptUploadInterval = 10 * time.Minute
+const (
+	transcriptUploadInterval = 10 * time.Minute
+	endedRetention           = 7 * 24 * time.Hour
+)
 
 type endedSession struct {
 	SessionId      string `json:"sessionId"`
@@ -599,12 +602,14 @@ func consumeEndedMarker(sessionId string) bool {
 }
 
 // flushPendingTranscripts uploads any trailing transcript bytes from
-// previous Antigravity sessions whose last idle Stop was throttled.
+// previous Antigravity sessions whose last idle Stop was throttled, and
+// prunes marker files older than endedRetention once caught up.
 func flushPendingTranscripts(c *Client, sp *Space, currentSessionId string) {
 	entries, err := os.ReadDir(endedDir())
 	if err != nil {
 		return
 	}
+	cutoff := time.Now().Add(-endedRetention)
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
 			continue
@@ -618,23 +623,43 @@ func flushPendingTranscripts(c *Client, sp *Space, currentSessionId string) {
 		if err := json.Unmarshal(b, &es); err != nil || es.SessionId == "" || es.SessionId == currentSessionId || !es.Ended {
 			continue
 		}
+		stale := es.UploadedAt > 0 && time.Unix(es.UploadedAt, 0).Before(cutoff)
+		if !stale {
+			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+				stale = true
+			}
+		}
 		if es.TranscriptPath == "" {
+			if stale {
+				_ = os.Remove(p)
+			}
 			continue
 		}
 		fi, err := os.Stat(es.TranscriptPath)
 		if err != nil {
 			if os.IsNotExist(err) {
-				es.TranscriptPath = ""
-				saveEndedSession(&es)
+				if stale {
+					_ = os.Remove(p)
+				} else {
+					es.TranscriptPath = ""
+					saveEndedSession(&es)
+				}
 			}
 			continue
 		}
 		mtime := fi.ModTime().UnixNano()
 		if mtime == es.UploadedMtime {
+			if stale {
+				_ = os.Remove(p)
+			}
 			continue
 		}
 		if err := archiveTranscript(c, sp, es.SessionId, es.TranscriptPath); err != nil {
 			recordErrorStat("transcript archive", err)
+			continue
+		}
+		if stale {
+			_ = os.Remove(p)
 			continue
 		}
 		es.UploadedAt = time.Now().Unix()
