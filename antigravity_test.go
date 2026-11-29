@@ -11,8 +11,11 @@ import (
 )
 
 func TestAntigravityInstallMergesOnlyItsEntry(t *testing.T) {
-	t.Setenv("ANTIGRAVITY_CONFIG_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	tool := &antigravityTool{}
+	if err := os.MkdirAll(filepath.Dir(tool.HookFile()), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	const original = `{"lint-checker":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./lint.sh"}]}]},"any-agents":{"SessionStart":[{"type":"command","command":"/old/any-agents hook --tool antigravity session-start"}]}}`
 	if err := os.WriteFile(tool.HookFile(), []byte(original), 0o600); err != nil {
 		t.Fatal(err)
@@ -92,7 +95,10 @@ func TestAntigravityInstallMergesOnlyItsEntry(t *testing.T) {
 
 func TestAntigravityHookInstallKeepsSymlink(t *testing.T) {
 	tool := &antigravityTool{}
-	t.Setenv("ANTIGRAVITY_CONFIG_DIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(tool.HookFile()), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	target := filepath.Join(t.TempDir(), "dotfiles-hooks.json")
 	if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
@@ -112,9 +118,9 @@ func TestAntigravityHookInstallKeepsSymlink(t *testing.T) {
 }
 
 func TestAntigravityConfigScope(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("ANTIGRAVITY_CONFIG_DIR", home)
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ANY_AGENTS_TOOL", "antigravity")
+	home := currentTool().Home()
 	for _, path := range []string{
 		"AGENTS.md",
 		"GEMINI.md",
@@ -186,10 +192,25 @@ func TestAntigravitySelectionAndHookPayloads(t *testing.T) {
 		"conversationId": "agy-conv-123",
 		"workspacePaths": ["/repo/project"],
 		"transcriptPath": "/tmp/transcript_full.jsonl",
-		"hookEventName": "SessionStart"
+		"hookEventName": "SessionStart",
+		"lastUserInput": "Start working"
 	}`))
-	if in.SessionId != "agy-conv-123" || in.Cwd != "/repo/project" || in.Source != "startup" || in.TranscriptPath != "/tmp/transcript_full.jsonl" {
+	if in.SessionId != "agy-conv-123" || in.Cwd != "/repo/project" || in.Source != "startup" || in.TranscriptPath != "/tmp/transcript_full.jsonl" || in.Subagent {
 		t.Fatalf("unexpected SessionStart parse: %+v", in)
+	}
+
+	// Subagent detection: parentConversationId, rootConversationId mismatch, and explicit empty lastUserInput.
+	if !tool.ParseHookInput(strings.NewReader(`{"conversationId":"sub-1","parentConversationId":"agy-conv-123","lastUserInput":"task"}`)).Subagent {
+		t.Fatal("expected Subagent when parentConversationId is set")
+	}
+	if !tool.ParseHookInput(strings.NewReader(`{"conversationId":"sub-1","rootConversationId":"agy-conv-123","lastUserInput":"task"}`)).Subagent {
+		t.Fatal("expected Subagent when rootConversationId != conversationId")
+	}
+	if !tool.ParseHookInput(strings.NewReader(`{"conversationId":"sub-1","hookEventName":"SessionStart","lastUserInput":""}`)).Subagent {
+		t.Fatal("expected Subagent when lastUserInput is explicitly empty")
+	}
+	if tool.ParseHookInput(strings.NewReader(`{"conversationId":"agy-conv-123","hookEventName":"SessionStart"}`)).Subagent {
+		t.Fatal("omitted lastUserInput should not mark Subagent")
 	}
 
 	// PreInvocation: invocationNum 0 runs prompt recall; invocationNum > 0 skips.
@@ -216,12 +237,16 @@ func TestAntigravitySelectionAndHookPayloads(t *testing.T) {
 		t.Fatalf("unexpected run_command parse: %+v", pt3)
 	}
 
-	// Stop: continuationActive and fullyIdle flags.
+	// Stop: continuationActive, executionNum > 0 (agy 1.5.20), and fullyIdle flags.
 	sBusy := tool.ParseHookInput(strings.NewReader(`{"conversationId":"agy-conv-123","continuationActive":true,"fullyIdle":false}`))
 	if !sBusy.StopHookActive || sBusy.FullyIdle {
 		t.Fatalf("unexpected busy Stop parse: %+v", sBusy)
 	}
-	sIdle := tool.ParseHookInput(strings.NewReader(`{"conversationId":"agy-conv-123","continuationActive":false,"fullyIdle":true}`))
+	sCont := tool.ParseHookInput(strings.NewReader(`{"conversationId":"agy-conv-123","continuationActive":false,"executionNum":1,"fullyIdle":true}`))
+	if !sCont.StopHookActive || !sCont.FullyIdle {
+		t.Fatalf("expected StopHookActive when executionNum=1: %+v", sCont)
+	}
+	sIdle := tool.ParseHookInput(strings.NewReader(`{"conversationId":"agy-conv-123","continuationActive":false,"executionNum":0,"fullyIdle":true}`))
 	if sIdle.StopHookActive || !sIdle.FullyIdle {
 		t.Fatalf("unexpected idle Stop parse: %+v", sIdle)
 	}
@@ -282,7 +307,7 @@ func TestAntigravityHookOutputs(t *testing.T) {
 	}
 }
 
-func TestReadMemoryIndexAndEndedMarker(t *testing.T) {
+func TestReadMemoryIndexAndEndedSessionMarker(t *testing.T) {
 	t.Setenv("ANY_AGENTS_HOME", t.TempDir())
 	memDir := t.TempDir()
 	if got := readMemoryIndex(memDir); got != "" {
@@ -305,16 +330,26 @@ func TestReadMemoryIndexAndEndedMarker(t *testing.T) {
 	if consumeEndedMarker(sid) {
 		t.Fatal("marker should not exist initially")
 	}
-	writeEndedMarker(sid)
+	saveEndedSession(&endedSession{
+		SessionId:      sid,
+		Ended:          true,
+		TranscriptPath: "/tmp/t.jsonl",
+		UploadedAt:     1700000000,
+		UploadedMtime:  123456,
+	})
 	if !consumeEndedMarker(sid) {
 		t.Fatal("expected marker to be consumed")
 	}
 	if consumeEndedMarker(sid) {
 		t.Fatal("marker should only consume once")
 	}
-	writeEndedMarker(sid)
+	// Consuming keeps upload timestamps intact for throttling subsequent Stops.
+	es := loadEndedSession(sid)
+	if es == nil || es.Ended || es.UploadedAt != 1700000000 || es.UploadedMtime != 123456 || es.TranscriptPath != "/tmp/t.jsonl" {
+		t.Fatalf("unexpected state after consume: %+v", es)
+	}
 	clearEndedMarker(sid)
-	if consumeEndedMarker(sid) {
-		t.Fatal("cleared marker should not consume")
+	if loadEndedSession(sid) != nil {
+		t.Fatal("cleared marker should be removed")
 	}
 }

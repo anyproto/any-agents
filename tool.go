@@ -73,6 +73,7 @@ type hookInput struct {
 	StopHookActive bool // a Stop hook already held this turn once
 	SkipPrompt     bool // harness fired prompt hook mid-turn (e.g. PreInvocation after tool calls)
 	FullyIdle      bool // Stop hook: all background tasks are done
+	Subagent       bool // hook fired inside a child subagent conversation
 }
 
 // --- Claude Code ---

@@ -327,8 +327,10 @@ func testCodexInstall(t *testing.T) {
 
 func testAntigravityInstall(t *testing.T) {
 	const sid = "e2ea9111-1234-4567-8901-abcdef123456"
+	const subSid = "e2ea9111-sub0-4567-8901-abcdef123456"
+	const sid2 = "e2ea9111-2222-4567-8901-abcdef123456"
 	agyHome := filepath.Join(homeA, ".gemini", "config")
-	o := runOpts{extraEnv: []string{"ANTIGRAVITY_CONFIG_DIR=" + agyHome, "ANTIGRAVITY_CONVERSATION_ID=" + sid, "ANTIGRAVITY_AGENT=1", "ANY_AGENTS_ADDR="}}
+	o := runOpts{extraEnv: []string{"ANTIGRAVITY_CONVERSATION_ID=" + sid, "ANTIGRAVITY_AGENT=1", "ANY_AGENTS_ADDR="}}
 	ps := loadStateT(t, homeA).priv()
 	claudeFile := filepath.Join(toolHome(homeA), "settings.json")
 	before := readFile(t, claudeFile)
@@ -340,14 +342,25 @@ func testAntigravityInstall(t *testing.T) {
 
 	hook := func(action string, fields map[string]any) string {
 		t.Helper()
-		fields["conversationId"], fields["cwd"] = sid, projDir
+		if _, ok := fields["conversationId"]; !ok {
+			fields["conversationId"] = sid
+		}
+		fields["cwd"] = projDir
 		event := o
 		event.stdin = mustJSON(fields)
 		out, stderr := runCLI(t, event, "hook", "--tool", "antigravity", action)
 		mustNotLogErrors(t, stderr, action)
 		return out
 	}
-	start := hook("session-start", map[string]any{"hookEventName": "SessionStart"})
+
+	// Subagent SessionStart (explicit empty lastUserInput) is skipped.
+	subOut := hook("session-start", map[string]any{"conversationId": subSid, "hookEventName": "SessionStart", "lastUserInput": ""})
+	mustEqual(t, strings.TrimSpace(subOut), "", "subagent SessionStart silent")
+	if rows := apiQueryObjectsIn(t, ps.Id, collectionFilter(ps.owner("session"), map[string]any{ps.propPath("session", "sessionId"): subSid})); len(rows) != 0 {
+		t.Fatalf("subagent created a session object: %v", rows)
+	}
+
+	start := hook("session-start", map[string]any{"hookEventName": "SessionStart", "lastUserInput": "Start e2e session"})
 	mustContain(t, start, "injectSteps", "Antigravity SessionStart envelope")
 	mustContain(t, start, "Project memory files:", "Antigravity memory hint")
 	row := sessionRow(t, ps, sid)
@@ -366,24 +379,38 @@ func testAntigravityInstall(t *testing.T) {
 		t.Fatalf("Antigravity post-tool records: %v", rows)
 	}
 
-	// Non-idle Stop leaves session active; idle Stop ends it and archives transcript.
+	// Non-idle Stop leaves session active; first idle Stop ends it and archives transcript.
 	transcript := filepath.Join(tmpRoot, "antigravity-transcript.jsonl")
 	writeFile(t, transcript, "{\"step\":1}\n")
-	hook("stop", map[string]any{"hookEventName": "Stop", "fullyIdle": false, "transcriptPath": transcript})
+	hook("stop", map[string]any{"hookEventName": "Stop", "fullyIdle": false, "transcriptPath": transcript, "lastUserInput": "Start e2e session"})
 	row = sessionRow(t, ps, sid)
 	mustEqual(t, choiceOf(row, ps.owner("session"), ps.prop("session", "status")), "active", "non-idle Stop keeps session active")
 
-	hook("stop", map[string]any{"hookEventName": "Stop", "fullyIdle": true, "transcriptPath": transcript})
+	hook("stop", map[string]any{"hookEventName": "Stop", "fullyIdle": true, "transcriptPath": transcript, "lastUserInput": "Start e2e session"})
 	row = sessionRow(t, ps, sid)
 	mustEqual(t, choiceOf(row, ps.owner("session"), ps.prop("session", "status")), "ended", "idle Stop ends session")
 	output := filepath.Join(tmpRoot, "restored-antigravity-transcript.jsonl")
 	runCLI(t, o, "session", "transcript", "-o", output)
-	mustEqual(t, readFile(t, output), readFile(t, transcript), "Antigravity transcript")
+	mustEqual(t, readFile(t, output), "{\"step\":1}\n", "Antigravity transcript after turn 1")
 
 	// Next turn's PreInvocation (invocationNum 0) automatically reopens the session.
 	hook("prompt", map[string]any{"hookEventName": "PreInvocation", "invocationNum": 0, "lastUserInput": "continue"})
 	row = sessionRow(t, ps, sid)
 	mustEqual(t, choiceOf(row, ps.owner("session"), ps.prop("session", "status")), "active", "PreInvocation reopens session")
+
+	// Second idle Stop within 10 minutes ends the session but throttles transcript re-upload;
+	// the next conversation's SessionStart flushes the trailing transcript.
+	updatedTranscript := "{\"step\":1}\n{\"step\":2}\n"
+	writeFile(t, transcript, updatedTranscript)
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(transcript, future, future)
+	hook("stop", map[string]any{"hookEventName": "Stop", "fullyIdle": true, "transcriptPath": transcript, "lastUserInput": "continue"})
+	runCLI(t, o, "session", "transcript", "-o", output)
+	mustEqual(t, readFile(t, output), "{\"step\":1}\n", "turn 2 transcript upload throttled")
+
+	hook("session-start", map[string]any{"conversationId": sid2, "hookEventName": "SessionStart", "lastUserInput": "Next conversation"})
+	runCLI(t, o, "session", "transcript", "-o", output)
+	mustEqual(t, readFile(t, output), updatedTranscript, "next SessionStart flushed trailing transcript")
 }
 
 // --- cleanup ---

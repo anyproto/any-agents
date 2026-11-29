@@ -79,15 +79,16 @@ If Claude Code already uses the private space, the command adds Antigravity to
 the same space and Machine page.
 
 The installer merges an `"any-agents"` entry into
-`$ANTIGRAVITY_CONFIG_DIR/hooks.json` (default `~/.gemini/config/hooks.json`,
-shared by Antigravity CLI `agy`, Antigravity App and Antigravity IDE), keeping
-all other hook entries untouched and backing up the previous file to
-`hooks.json.bak-any-agents`. Inside an Antigravity session, `any-agents`
-auto-detects `ANTIGRAVITY_CONVERSATION_ID` (outside a session, pass
-`ANY_AGENTS_TOOL=antigravity`).
+`~/.gemini/config/hooks.json` (shared by Antigravity CLI `agy`, Antigravity App
+and Antigravity IDE), keeping all other hook entries untouched and backing up
+the previous file to `hooks.json.bak-any-agents`. Inside an Antigravity
+session, `any-agents` auto-detects `ANTIGRAVITY_CONVERSATION_ID` (outside a
+session, pass `ANY_AGENTS_TOOL=antigravity`).
 
-Antigravity uses four lifecycle hooks:
-- `SessionStart` pulls memories and config, creates the Session page and injects
+Antigravity uses four lifecycle hooks (subagent conversations are skipped for
+session lifecycle hooks):
+- `SessionStart` flushes any throttled trailing transcript from prior ended
+  sessions, pulls memories and config, creates the Session page and injects
   the startup context together with the project's `MEMORY.md` index.
 - `PreInvocation` runs auto-recall and unread collab notices on the first
   invocation of each user turn (`invocationNum == 0`), and automatically reopens
@@ -96,8 +97,10 @@ Antigravity uses four lifecycle hooks:
   `write_to_file`, `replace_file_content`, `multi_replace_file_content`) and
   `run_command` to push memory and config changes immediately.
 - `Stop` holds the agent once per turn when a collab has unread replies; when
-  stopping idle (`fullyIdle: true`), it archives the latest transcript, pushes
-  memory and config, marks the session ended and refreshes the status page.
+  stopping idle (`fullyIdle: true`), it pushes memory and config, marks the
+  session ended, refreshes the private status page and archives the transcript
+  at most once every 10 minutes (any skipped tail is uploaded by the next
+  `SessionStart`).
 
 ### Codex
 
@@ -300,13 +303,12 @@ and bundled `skills/.system/`. Codex account credentials, `config.toml`,
 hook definitions and the native memory database stay on the machine.
 Skills installed outside this config home are outside the mirror.
 
-The Antigravity config roots under `$ANTIGRAVITY_CONFIG_DIR` (default
-`~/.gemini/config`) are `AGENTS.md`, `GEMINI.md`, `rules/`, `skills/` and
-`agents/`. Machine-local files (`hooks.json`, `mcp_config.json`, `config.json`,
-`projects/`, `plugins/`) and symlinks stay on the machine. Its project memory
-mirror lives in `$ANY_AGENTS_HOME/projects/antigravity-<repo>/memory/`, and
-`SessionStart` injects the directory path and `MEMORY.md` index into the
-session.
+The Antigravity config roots under `~/.gemini/config` are `AGENTS.md`,
+`GEMINI.md`, `rules/`, `skills/` and `agents/`. Machine-local files
+(`hooks.json`, `mcp_config.json`, `config.json`, `projects/`, `plugins/`) and
+symlinks stay on the machine. Its project memory mirror lives in
+`$ANY_AGENTS_HOME/projects/antigravity-<repo>/memory/`, and `SessionStart`
+injects the directory path and `MEMORY.md` index into the session.
 
 The Codex project memory mirror lives in
 `$ANY_AGENTS_HOME/projects/codex-<repo>/memory/` (default

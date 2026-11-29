@@ -9,9 +9,8 @@ import (
 )
 
 // antigravityTool adapts Google Antigravity (CLI, App, IDE): personal
-// customizations live under ~/.gemini/config/ (override with
-// ANTIGRAVITY_CONFIG_DIR), hooks use its named-entry hooks.json format,
-// and command hooks communicate in camelCase protojson.
+// customizations live under ~/.gemini/config/, hooks use its named-entry
+// hooks.json format, and command hooks communicate in camelCase protojson.
 type antigravityTool struct{}
 
 func (*antigravityTool) Name() string       { return "antigravity" }
@@ -25,12 +24,8 @@ func (*antigravityTool) Version() string {
 	return toolVersion("agy")
 }
 
-// Home is $ANTIGRAVITY_CONFIG_DIR, else ~/.gemini/config (shared by
-// Antigravity CLI, App, and IDE).
+// Home is ~/.gemini/config (shared by Antigravity CLI, App, and IDE).
 func (*antigravityTool) Home() string {
-	if h := os.Getenv("ANTIGRAVITY_CONFIG_DIR"); h != "" {
-		return h
-	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".gemini", "config")
 }
@@ -51,16 +46,19 @@ func (*antigravityTool) MemoryDir(projectDir string) string {
 
 func (*antigravityTool) ParseHookInput(r io.Reader) *hookInput {
 	var in struct {
-		ConversationId     string   `json:"conversationId"`
-		TranscriptPath     string   `json:"transcriptPath"`
-		Cwd                string   `json:"cwd"`
-		WorkspacePaths     []string `json:"workspacePaths"`
-		HookEventName      string   `json:"hookEventName"`
-		LastUserInput      string   `json:"lastUserInput"`
-		InvocationNum      int      `json:"invocationNum"`
-		ContinuationActive bool     `json:"continuationActive"`
-		FullyIdle          *bool    `json:"fullyIdle"`
-		ToolCall           struct {
+		ConversationId       string   `json:"conversationId"`
+		ParentConversationId string   `json:"parentConversationId"`
+		RootConversationId   string   `json:"rootConversationId"`
+		TranscriptPath       string   `json:"transcriptPath"`
+		Cwd                  string   `json:"cwd"`
+		WorkspacePaths       []string `json:"workspacePaths"`
+		HookEventName        string   `json:"hookEventName"`
+		LastUserInput        *string  `json:"lastUserInput"`
+		InvocationNum        int      `json:"invocationNum"`
+		ExecutionNum         int      `json:"executionNum"`
+		ContinuationActive   bool     `json:"continuationActive"`
+		FullyIdle            *bool    `json:"fullyIdle"`
+		ToolCall             struct {
 			Name string         `json:"name"`
 			Args map[string]any `json:"args"`
 		} `json:"toolCall"`
@@ -87,6 +85,19 @@ func (*antigravityTool) ParseHookInput(r io.Reader) *hookInput {
 		fullyIdle = *in.FullyIdle
 	}
 
+	prompt := ""
+	if in.LastUserInput != nil {
+		prompt = *in.LastUserInput
+	}
+
+	// Antigravity subagents fire SessionStart, PreInvocation and Stop under
+	// their own conversationId. Match both explicit parent/root linkage and
+	// agy 1.5.20's current payload where those fields are omitted and
+	// subagents carry an explicit empty lastUserInput.
+	subagent := in.ParentConversationId != "" ||
+		(in.RootConversationId != "" && in.RootConversationId != in.ConversationId) ||
+		(in.LastUserInput != nil && *in.LastUserInput == "")
+
 	source := ""
 	if in.HookEventName == "SessionStart" {
 		source = "startup"
@@ -100,10 +111,14 @@ func (*antigravityTool) ParseHookInput(r io.Reader) *hookInput {
 		ToolName:       in.ToolCall.Name,
 		FilePath:       filePath,
 		Command:        command,
-		Prompt:         in.LastUserInput,
-		StopHookActive: in.ContinuationActive,
+		Prompt:         prompt,
+		// agy 1.5.20 keeps continuationActive=false on repeated Stops while
+		// incrementing executionNum (0 -> 1 -> ...); check both so Stop holds
+		// at most once per turn.
+		StopHookActive: in.ContinuationActive || in.ExecutionNum > 0,
 		SkipPrompt:     in.InvocationNum > 0,
 		FullyIdle:      fullyIdle,
+		Subagent:       subagent,
 	}
 }
 
