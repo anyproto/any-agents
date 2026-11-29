@@ -24,6 +24,9 @@ func hookClient() *Client {
 
 func hookSessionStart(tool Tool) {
 	in := tool.ParseHookInput(os.Stdin)
+	if in.Subagent {
+		return
+	}
 	c := hookClient()
 	st, err := loadState()
 	if err == nil {
@@ -36,6 +39,9 @@ func hookSessionStart(tool Tool) {
 	sp := st.private()
 	bumpStat("sessions", 1)
 	defer flushStats(c, sp)
+	if tool.Name() == "antigravity" {
+		flushPendingTranscripts(c, sp, in.SessionId)
+	}
 	shared := pullSharedMemory(c, st, in.Cwd)
 	if n, err := pullMemory(c, sp, in.Cwd, false, shared); err != nil {
 		recordErrorStat("pull", err)
@@ -67,6 +73,10 @@ func hookSessionEnd(tool Tool) {
 	if err != nil || st.private() == nil || !st.private().ready() {
 		return
 	}
+	finishSession(c, st, in)
+}
+
+func finishSession(c *Client, st *State, in *hookInput) {
 	sp := st.private()
 	defer flushStats(c, sp)
 	if in.SessionId != "" {
@@ -86,6 +96,9 @@ func hookSessionEnd(tool Tool) {
 	if err := pushMemory(c, sp, in.Cwd); err != nil {
 		recordErrorStat("push", err)
 	}
+	if err := pushSharedMemory(c, st, in.Cwd); err != nil {
+		recordErrorStat("shared push", err)
+	}
 	if err := pushConfig(c, sp); err != nil {
 		recordErrorStat("config push", err)
 	}
@@ -96,6 +109,56 @@ func hookSessionEnd(tool Tool) {
 				fmt.Fprintf(os.Stderr, "any-agents: status page %s: %v\n", s.Name, err)
 			}
 		}
+	}
+}
+
+// finishAntigravityTurn runs on an idle Stop (Antigravity has no SessionEnd
+// event). To keep turn latency low, transcript uploads are throttled to at
+// most once per transcriptUploadInterval; any skipped tail is uploaded by the
+// next SessionStart on this machine, and only the private status page is
+// re-rendered here.
+func finishAntigravityTurn(c *Client, st *State, in *hookInput) {
+	sp := st.private()
+	defer flushStats(c, sp)
+	if in.SessionId != "" {
+		if _, err := sessionEnd(c, st, in.SessionId); err != nil {
+			recordErrorStat("session end", err)
+		} else {
+			es := loadEndedSession(in.SessionId)
+			if es == nil {
+				es = &endedSession{SessionId: in.SessionId}
+			}
+			es.Ended = true
+			if in.TranscriptPath != "" {
+				es.TranscriptPath = in.TranscriptPath
+				if fi, statErr := os.Stat(in.TranscriptPath); statErr == nil {
+					mtime := fi.ModTime().UnixNano()
+					due := es.UploadedAt == 0 || time.Since(time.Unix(es.UploadedAt, 0)) >= transcriptUploadInterval
+					if due && mtime != es.UploadedMtime {
+						if err := archiveTranscript(c, sp, in.SessionId, in.TranscriptPath); err != nil {
+							recordErrorStat("transcript archive", err)
+						} else {
+							es.UploadedAt = time.Now().Unix()
+							es.UploadedMtime = mtime
+						}
+					}
+				}
+			}
+			saveEndedSession(es)
+		}
+	}
+	if err := pushMemory(c, sp, in.Cwd); err != nil {
+		recordErrorStat("push", err)
+	}
+	if err := pushSharedMemory(c, st, in.Cwd); err != nil {
+		recordErrorStat("shared push", err)
+	}
+	if err := pushConfig(c, sp); err != nil {
+		recordErrorStat("config push", err)
+	}
+	_ = touchMachine(c, sp, "idle")
+	if err := renderStatusPage(c, sp); err != nil {
+		fmt.Fprintf(os.Stderr, "any-agents: status page %s: %v\n", sp.Name, err)
 	}
 }
 
@@ -169,11 +232,19 @@ func hookPostTool(tool Tool) {
 // the same record.
 func hookPrompt(tool Tool) {
 	in := tool.ParseHookInput(os.Stdin)
+	if in.Subagent || in.SkipPrompt {
+		return
+	}
 	st, err := loadState()
 	if err != nil || st.private() == nil || !st.private().ready() {
 		return
 	}
 	c := hookClient()
+	if in.SessionId != "" && consumeEndedMarker(in.SessionId) {
+		if err := sessionReopen(c, st, in.SessionId); err != nil {
+			recordErrorStat("session reopen", err)
+		}
+	}
 	prompt := strings.TrimSpace(in.Prompt)
 	notice := unreadCollabNotice(c, st, in.SessionId)
 	if len(prompt) < 20 || len(strings.Fields(prompt)) < 4 ||
@@ -302,18 +373,27 @@ func unreadCollabNotice(c *Client, st *State, sessionId string) string {
 
 // hookStop holds the agent once per turn when a collab this session took
 // part in has an unread reply, so posting an answer is not the end of
-// the task; a sibling session of the same member is left alone.
+// the task; a sibling session of the same member is left alone. Harnesses
+// without a SessionEnd event (Antigravity) also flush and mark the session
+// ended when stopping idle; the next turn's prompt hook reopens it.
 func hookStop(tool Tool) {
 	in := tool.ParseHookInput(os.Stdin)
-	if in.StopHookActive {
+	if in.Subagent {
 		return
 	}
 	st, err := loadState()
 	if err != nil || st.private() == nil || !st.private().ready() {
 		return
 	}
-	if notice := unreadCollabNotice(hookClient(), st, in.SessionId); notice != "" {
-		tool.EmitBlock(strings.TrimSpace(notice))
+	c := hookClient()
+	if !in.StopHookActive {
+		if notice := unreadCollabNotice(c, st, in.SessionId); notice != "" {
+			tool.EmitBlock(strings.TrimSpace(notice))
+			return
+		}
+	}
+	if tool.Name() == "antigravity" && in.FullyIdle {
+		finishAntigravityTurn(c, st, in)
 	}
 }
 
@@ -451,4 +531,139 @@ func saveRagSeen(sessionId string, seen map[string]bool) {
 	_ = os.MkdirAll(filepath.Dir(ragSeenPath(sessionId)), 0o755)
 	b, _ := json.Marshal(seen)
 	_ = os.WriteFile(ragSeenPath(sessionId), b, 0o644)
+}
+
+const (
+	transcriptUploadInterval = 10 * time.Minute
+	endedRetention           = 7 * 24 * time.Hour
+)
+
+type endedSession struct {
+	SessionId      string `json:"sessionId"`
+	Ended          bool   `json:"ended"`
+	TranscriptPath string `json:"transcriptPath,omitempty"`
+	UploadedAt     int64  `json:"uploadedAt,omitempty"`
+	UploadedMtime  int64  `json:"uploadedMtime,omitempty"`
+}
+
+func endedDir() string {
+	return filepath.Join(stateDir(), "ended")
+}
+
+func endedMarkerPath(sessionId string) string {
+	return filepath.Join(endedDir(), slugify(sessionId)+".json")
+}
+
+func loadEndedSession(sessionId string) *endedSession {
+	if sessionId == "" {
+		return nil
+	}
+	b, err := os.ReadFile(endedMarkerPath(sessionId))
+	if err != nil {
+		return nil
+	}
+	var es endedSession
+	if err := json.Unmarshal(b, &es); err != nil {
+		return nil
+	}
+	if es.SessionId == "" {
+		es.SessionId = sessionId
+	}
+	return &es
+}
+
+func saveEndedSession(es *endedSession) {
+	if es == nil || es.SessionId == "" {
+		return
+	}
+	p := endedMarkerPath(es.SessionId)
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	b, _ := json.Marshal(es)
+	_ = writePrivateFile(p, b)
+}
+
+func clearEndedMarker(sessionId string) {
+	if sessionId == "" {
+		return
+	}
+	_ = os.Remove(endedMarkerPath(sessionId))
+}
+
+// consumeEndedMarker flips Ended from true to false while keeping
+// transcript upload timestamps intact for throttling later Stops.
+func consumeEndedMarker(sessionId string) bool {
+	es := loadEndedSession(sessionId)
+	if es == nil || !es.Ended {
+		return false
+	}
+	es.Ended = false
+	saveEndedSession(es)
+	return true
+}
+
+// flushPendingTranscripts uploads any trailing transcript bytes from
+// previous Antigravity sessions whose last idle Stop was throttled, and
+// prunes marker files older than endedRetention once caught up.
+func flushPendingTranscripts(c *Client, sp *Space, currentSessionId string) {
+	entries, err := os.ReadDir(endedDir())
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-endedRetention)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		p := filepath.Join(endedDir(), ent.Name())
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var es endedSession
+		if err := json.Unmarshal(b, &es); err != nil || es.SessionId == "" || es.SessionId == currentSessionId || !es.Ended {
+			continue
+		}
+		stale := es.UploadedAt > 0 && time.Unix(es.UploadedAt, 0).Before(cutoff)
+		if !stale {
+			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+				stale = true
+			}
+		}
+		if es.TranscriptPath == "" {
+			if stale {
+				_ = os.Remove(p)
+			}
+			continue
+		}
+		fi, err := os.Stat(es.TranscriptPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				if stale {
+					_ = os.Remove(p)
+				} else {
+					es.TranscriptPath = ""
+					saveEndedSession(&es)
+				}
+			}
+			continue
+		}
+		mtime := fi.ModTime().UnixNano()
+		if mtime == es.UploadedMtime {
+			if stale {
+				_ = os.Remove(p)
+			}
+			continue
+		}
+		if err := archiveTranscript(c, sp, es.SessionId, es.TranscriptPath); err != nil {
+			recordErrorStat("transcript archive", err)
+			continue
+		}
+		if stale {
+			_ = os.Remove(p)
+			continue
+		}
+		es.UploadedAt = time.Now().Unix()
+		es.UploadedMtime = mtime
+		saveEndedSession(&es)
+	}
 }

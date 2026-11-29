@@ -11,7 +11,7 @@ import (
 
 const usage = `any-agents — shared context for coding agents, backed by any spaces
 
-  install [--tool claude|codex] [--create-space]     resolve or create the private space + bundles, copy the binary, merge the tool's hooks
+  install [--tool claude|codex|antigravity] [--create-space]     resolve or create the private space + bundles, copy the binary, merge the tool's hooks
   status | version             show state / versions
   pull [dir] [--allow-deletions]   mirror memories + config down     (session-start hook)
   push [dir]                   mirror memories + config up            (session-end / post-tool hooks)
@@ -129,7 +129,7 @@ func main() {
 
 func cmdInstall(args []string) {
 	fs, _ := parseArgs("install", args, func(fs *flag.FlagSet) {
-		fs.String("tool", "", "install hooks for this harness (claude or codex)")
+		fs.String("tool", "", "install hooks for this harness (claude, codex or antigravity)")
 		fs.Bool("create-space", false, "create the private space when this account does not have it yet")
 		fs.String("addr", "", "pin the any server's address (host:port) for every later call; auto returns to discovery")
 	})

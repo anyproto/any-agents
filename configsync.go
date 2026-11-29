@@ -73,10 +73,11 @@ func configPathAllowed(tool Tool, rel string) bool {
 	return false
 }
 
-// A personal Codex skill may link into a different part of the home,
-// including auth.json. Neither upload the target nor write through it.
-func codexConfigLink(tool Tool, rel string) bool {
-	if tool.Name() != "codex" {
+// A personal skill or rule may link into a different part of the home
+// (such as credentials or mcp_config.json). Neither upload the target
+// nor write through it.
+func skipConfigSymlink(tool Tool, rel string) bool {
+	if tool.Name() != "codex" && tool.Name() != "antigravity" {
 		return false
 	}
 	for p := filepath.FromSlash(rel); p != "."; p = filepath.Dir(p) {
@@ -96,7 +97,7 @@ func scanConfigBundle() (map[string]*localConf, error) {
 	add := func(path string) error {
 		rel, _ := filepath.Rel(base, path)
 		rel = filepath.ToSlash(rel)
-		if codexConfigLink(tool, rel) {
+		if skipConfigSymlink(tool, rel) {
 			return nil
 		}
 		if strings.Contains(rel, ":") { // ':' is our path separator in ids
@@ -162,7 +163,7 @@ func fetchConfigRecords(c *Client, sp *Space) (map[string]map[string]any, error)
 			continue // a removed file; the id stays reusable
 		}
 		rel, _ := r["path"].(string)
-		if id, ok := r["id"].(string); ok && configPathAllowed(currentTool(), rel) && id == configId(rel) && !codexConfigLink(currentTool(), rel) {
+		if id, ok := r["id"].(string); ok && configPathAllowed(currentTool(), rel) && id == configId(rel) && !skipConfigSymlink(currentTool(), rel) {
 			out[id] = r
 		}
 	}
@@ -190,7 +191,7 @@ func retractConfig(c *Client, sp *Space, ids []string) error {
 // and moves their records out of remote.
 func splitSkipped(ss *SyncState, remote map[string]map[string]any) map[string]map[string]any {
 	for id, s := range ss.Records {
-		if !configPathAllowed(currentTool(), s.File) || configSkipped(s.File) || codexConfigLink(currentTool(), s.File) {
+		if !configPathAllowed(currentTool(), s.File) || configSkipped(s.File) || skipConfigSymlink(currentTool(), s.File) {
 			delete(ss.Records, id)
 		}
 	}
@@ -266,7 +267,7 @@ func pullConfig(c *Client, sp *Space) (int, error) {
 			return applied, err
 		}
 		if localChanged {
-			if codexConfigLink(currentTool(), rel+".conflict") {
+			if skipConfigSymlink(currentTool(), rel+".conflict") {
 				return applied, fmt.Errorf("refusing to write through symlink %s.conflict", rel)
 			}
 			// The space wins, the local version is kept next to it.

@@ -160,6 +160,7 @@ session:
     choices.tool:
         - claude: {name: "Claude Code", color: "orange"}
         - codex: {name: "Codex", color: "green"}
+        - antigravity: {name: "Antigravity", color: "purple"}
         - gemini: {name: "Gemini CLI", color: "blue"}
         - other: {name: "Other", color: "grey"}
 ---

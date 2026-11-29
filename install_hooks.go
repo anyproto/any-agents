@@ -12,7 +12,7 @@ import (
 
 // Match the command itself. Mentions of the binary in another command,
 // a status message, or another handler in the group belong to the user.
-var bridgeCommand = regexp.MustCompile(`^(?:/(?:[a-zA-Z0-9_./-]+/)?)?(any-agents|any-claude) hook (?:--tool (claude|codex) )?(session-start|session-end|post-tool|prompt|stop)$`)
+var bridgeCommand = regexp.MustCompile(`^(?:/(?:[a-zA-Z0-9_./-]+/)?)?(any-agents|any-claude) hook (?:--tool (claude|codex|antigravity) )?(session-start|session-end|post-tool|prompt|stop)$`)
 var plainShellPath = regexp.MustCompile(`^[a-zA-Z0-9_./-]+$`)
 
 func shellPath(path string) string {
@@ -42,44 +42,51 @@ func installHooks(tool Tool, bin string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	hooks := map[string]json.RawMessage{}
-	if data, ok := raw["hooks"]; ok {
-		if err := json.Unmarshal(data, &hooks); err != nil || hooks == nil {
-			return fmt.Errorf("invalid hooks object in %s", path)
-		}
-	}
-
-	matcher, endTimeout := "Write|Edit|MultiEdit|NotebookEdit|Bash", 120
-	if tool.Name() == "codex" {
-		matcher, endTimeout = "^(Bash|apply_patch)$", 3
-	}
-	for _, spec := range []struct {
-		event, action, matcher string
-		timeout                int
-	}{
-		{"SessionStart", "session-start", "", 60},
-		{"SessionEnd", "session-end", "", endTimeout},
-		{"PostToolUse", "post-tool", matcher, 0},
-		{"UserPromptSubmit", "prompt", "", 0},
-		{"Stop", "stop", "", 30},
-	} {
-		cmd := shellPath(bin) + " hook --tool " + tool.Name() + " " + spec.action
-		h := map[string]any{"type": "command", "command": cmd}
-		if spec.timeout > 0 {
-			h["timeout"] = spec.timeout
-		}
-		desired := hookGroup{}
-		desired["hooks"], _ = json.Marshal([]any{h})
-		if spec.matcher != "" {
-			desired["matcher"], _ = json.Marshal(spec.matcher)
-		}
-		groups, err := mergeHookGroups(hooks[spec.event], desired, cmd, tool.Name())
+	if tool.Name() == "antigravity" {
+		raw["any-agents"], err = json.Marshal(antigravityHookEntry(bin))
 		if err != nil {
-			return fmt.Errorf("%s in %s: %w", spec.event, path, err)
+			return err
 		}
-		hooks[spec.event], _ = json.Marshal(groups)
+	} else {
+		hooks := map[string]json.RawMessage{}
+		if data, ok := raw["hooks"]; ok {
+			if err := json.Unmarshal(data, &hooks); err != nil || hooks == nil {
+				return fmt.Errorf("invalid hooks object in %s", path)
+			}
+		}
+
+		matcher, endTimeout := "Write|Edit|MultiEdit|NotebookEdit|Bash", 120
+		if tool.Name() == "codex" {
+			matcher, endTimeout = "^(Bash|apply_patch)$", 3
+		}
+		for _, spec := range []struct {
+			event, action, matcher string
+			timeout                int
+		}{
+			{"SessionStart", "session-start", "", 60},
+			{"SessionEnd", "session-end", "", endTimeout},
+			{"PostToolUse", "post-tool", matcher, 0},
+			{"UserPromptSubmit", "prompt", "", 0},
+			{"Stop", "stop", "", 30},
+		} {
+			cmd := shellPath(bin) + " hook --tool " + tool.Name() + " " + spec.action
+			h := map[string]any{"type": "command", "command": cmd}
+			if spec.timeout > 0 {
+				h["timeout"] = spec.timeout
+			}
+			desired := hookGroup{}
+			desired["hooks"], _ = json.Marshal([]any{h})
+			if spec.matcher != "" {
+				desired["matcher"], _ = json.Marshal(spec.matcher)
+			}
+			groups, err := mergeHookGroups(hooks[spec.event], desired, cmd, tool.Name())
+			if err != nil {
+				return fmt.Errorf("%s in %s: %w", spec.event, path, err)
+			}
+			hooks[spec.event], _ = json.Marshal(groups)
+		}
+		raw["hooks"], _ = json.Marshal(hooks)
 	}
-	raw["hooks"], _ = json.Marshal(hooks)
 	out, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
@@ -97,6 +104,25 @@ func installHooks(tool Tool, bin string) error {
 		}
 	}
 	return writePrivateFile(target, out)
+}
+
+func antigravityHookEntry(bin string) map[string]any {
+	handler := func(action string, timeout int) map[string]any {
+		return map[string]any{
+			"type":    "command",
+			"command": shellPath(bin) + " hook --tool antigravity " + action,
+			"timeout": timeout,
+		}
+	}
+	return map[string]any{
+		"SessionStart": []any{handler("session-start", 60)},
+		"PostToolUse": []any{map[string]any{
+			"matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+			"hooks":   []any{handler("post-tool", 30)},
+		}},
+		"PreInvocation": []any{handler("prompt", 30)},
+		"Stop":          []any{handler("stop", 120)},
+	}
 }
 
 func mergeHookGroups(data json.RawMessage, desired hookGroup, cmd, tool string) ([]hookGroup, error) {

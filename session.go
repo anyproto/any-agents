@@ -77,6 +77,7 @@ func sessionStart(c *Client, st *State, tool Tool, sessionId, cwd, source string
 	if err != nil {
 		return "", err
 	}
+	clearEndedMarker(sessionId)
 	// Open tasks are not announced here on purpose: the agent would ask
 	// about them on every start. They stay one `any-agents task list` away
 	// and on the status page.
@@ -101,10 +102,57 @@ func sessionStart(c *Client, st *State, tool Tool, sessionId, cwd, source string
 		"`any-agents task list|show|done` handles the queue; `any-agents plan add <taskId> <file|->` records a plan on a task; " +
 		"`any-agents collab open|list|show|join|say|wait|done` asks other members' agents for help or helps them; " +
 		"`any-agents feedback \"…\" --kind memory-wrong --ref <id>` reports a stale memory.\n")
-	if tool.Name() == "codex" {
+	switch tool.Name() {
+	case "codex":
 		fmt.Fprintf(&b, "Project memory files: %s (MEMORY.md lists the mirrored entries).\n", tool.MemoryDir(cwd))
+	case "antigravity":
+		memDir := tool.MemoryDir(cwd)
+		fmt.Fprintf(&b, "Project memory files: %s (save durable project, user or feedback memories here as .md files with frontmatter; MEMORY.md is regenerated automatically).\n", memDir)
+		if idx := readMemoryIndex(memDir); idx != "" {
+			fmt.Fprintf(&b, "\n%s\n", idx)
+		}
 	}
 	return b.String(), nil
+}
+
+// readMemoryIndex loads MEMORY.md for harnesses that do not inject a
+// project memory index natively, capping size to keep startup context bounded.
+func readMemoryIndex(memDir string) string {
+	b, err := os.ReadFile(filepath.Join(memDir, "MEMORY.md"))
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(b))
+	if !strings.Contains(s, "\n- ") {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > 200 {
+		lines = append(lines[:200], "… (truncated; read MEMORY.md for the full list)")
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > 8192 {
+		out = trunc(out, 8192)
+	}
+	return out
+}
+
+// sessionReopen restores a session marked ended on an idle Stop when the
+// user continues the same conversation on a later turn.
+func sessionReopen(c *Client, st *State, sessionId string) error {
+	sp := st.private()
+	row := sessionById(c, sp, sessionId)
+	if row == nil {
+		return nil
+	}
+	objectId, _ := row["id"].(string)
+	vals := map[string]any{"status": []string{"active"}}
+	if err := c.SetProperties(sp.Id, objectId, sp.owner("session"), props(sp, "session", vals)); err != nil {
+		return err
+	}
+	syncSharedSession(c, st, row, vals)
+	_ = touchMachine(c, sp, "online")
+	return nil
 }
 
 func sessionEnd(c *Client, st *State, sessionId string) (string, error) {
