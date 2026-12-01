@@ -16,7 +16,7 @@ import (
 // expands it into the bundle ensure requests.
 
 const (
-	version      = "0.5.0"
+	version      = "0.5.1"
 	setupVersion = 8 // bump to force a full re-ensure on every machine
 
 	// pageType is any's built-in document type every collection member has.
