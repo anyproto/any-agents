@@ -154,6 +154,7 @@ session:
         - cwd: {name: "Working directory", type: "text", index: "none", hideEmpty: true}
         - sharedTo: {name: "Shared to", type: "url", index: "none", hideEmpty: true}
         - sharedFrom: {name: "Shared from", type: "url", index: "none", hideEmpty: true}
+        - animal: {name: "Animal", type: "text", index: "none", hideEmpty: true}
     choices.status:
         - active: {name: "Active", color: "green"}
         - ended: {name: "Ended", color: "grey"}

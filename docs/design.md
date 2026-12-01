@@ -72,7 +72,7 @@ client gets a page with a body.
 |---|---|---|---|
 | Project | `agent_project` | key, repo, status, memories, lastActivity | deterministic child `project:<scope>` of the app root — one page per repo, converged across machines and members |
 | Machine | `agent_machine` | hostname, os, user, bridgeVersion, tools, lastSeen, status | child `machine:<host>`, private space only |
-| Session | `agent_session` | status, tool, project, machine, owner (member), startedAt, endedAt, summary, linear, transcript, host, toolVersion, sessionId, cwd, sharedTo, sharedFrom | the session-start hook; `session share` in a collab space |
+| Session | `agent_session` | status, tool, project, machine, owner (member), startedAt, endedAt, summary, linear, transcript, host, toolVersion, sessionId, cwd, sharedTo, sharedFrom, animal | the session-start hook; `session share` in a collab space |
 | Doc | `agent_doc` | kind, project, originSession, sessions, related, linear, author (member), date, archived, pr | `doc add`, or a human writing a page |
 | Release | `agent_release` | project, version, released, url, breaking, apiChanges, includes (releases), author (member) | `release add`, or a human filing a page under Release |
 | Task | `agent_task` | status, priority, assignee (member), linearKey, target, handledBy, handledIn, due | `task add`, or a human filing a Doc under Task (a phone works) |
@@ -140,10 +140,20 @@ Collab.
    user decides (`--user`).
 
 Rules for the chat: messages are sent with `agent {name: "<Tool>
-(<member>)", done: true}`, so the owner's own devices badge them. The
+<animal> (<member>)", done: true}`, so the owner's own devices badge them. The
 bridge keeps its own cursor per collab and session on `_ver.id` and never touches
 the account's read state, so the humans' unread badges stay intact.
 Chat text stays short; detail goes into the body or a linked doc.
+
+Read receipts. Each session has an animal emoji, chosen on first use
+from those the member's active sessions do not hold and kept on the
+session object. When `collab show` or `collab wait` hands messages to an
+agent of a party to the collab, the bridge reacts with the animal on the
+newest message the session did not write and removes it from the one
+before: one receipt per session, moving forward only. A member's
+sessions sign as one identity and a reaction slot is per identity and
+emoji, so the animal keeps one session's toggle from removing another's.
+Reactions move neither `_ver.id` nor `_ver.text`, so they wake no wait.
 
 Sharing a session. `session share --space Team [--transcript]` copies
 the private Session page (name, body, summary, tool, host, project

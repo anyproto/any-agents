@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -213,6 +214,7 @@ func TestE2E(t *testing.T) {
 	t.Run("antigravity_joins_the_existing_install", testAntigravityInstall)
 	t.Run("collab_space_create_share_and_remove", testCollabSpace)
 	t.Run("collab_space_second_member_joins", testCollabMember)
+	t.Run("collab_read_receipts_per_session", testCollabReceipts)
 	t.Run("shared_memory_move_edit_push_and_mirror", testSharedMemory)
 	t.Run("search_finds_the_doc_body", testSearch)
 	t.Run("feedback_and_stats", testFeedbackAndStats)
@@ -1984,6 +1986,251 @@ func testCollabMember(t *testing.T) {
 	}
 	mustEqual(t, tm.coll("memories"), ts.coll("memories"), "member's memories dataset")
 	memberReady = !t.Failed()
+}
+
+// Two sessions of the owner and one of the member. recS1 and recS2 hash
+// to the same animal: the second gets another only by seeing the first's
+// on its session page.
+const (
+	recS1 = "e2e00004-4444-4444-8444-dddddddddddd"
+	recS2 = "e2e00005-5555-4555-8555-000000000014"
+	recM  = "e2e00006-6666-4666-8666-eeeeeeeeeeee"
+)
+
+// testCollabReceipts covers read receipts: each session's animal labels
+// its messages and is the reaction it moves onto the newest message it
+// was shown. Reactions are checked in the chat records.
+func testCollabReceipts(t *testing.T) {
+	if addrB == "" {
+		t.Skip("ANY_AGENTS_ADDR_B unset: no second member")
+	}
+	if !memberReady {
+		t.Fatal("no second member: collab_space_second_member_joins failed")
+	}
+	ps := loadStateT(t, homeA).priv()
+	s, animalProp := ps.owner("session"), ps.prop("session", "animal")
+	if animalProp == "" {
+		t.Fatal("the session bundle has no animal property")
+	}
+
+	// each session takes an animal no other active session holds, keeps
+	// it on its page and caches it
+	ctx1 := sessionStartHook(t, recS1, "startup")
+	ctx2 := sessionStartHook(t, recS2, "startup")
+	a1 := strOf(sessionRow(t, ps, recS1), s, animalProp)
+	a2 := strOf(sessionRow(t, ps, recS2), s, animalProp)
+	if a1 == "" || a2 == "" || a1 == a2 {
+		t.Fatalf("session animals %q and %q: want two distinct ones on the session pages", a1, a2)
+	}
+	t.Logf("session animals: %s %s", a1, a2)
+	mustContain(t, ctx1, "(yours is "+a1+")", "session-start context names the session's animal")
+	mustContain(t, ctx2, "(yours is "+a2+")", "session-start context names the session's animal")
+	for sid, a := range map[string]string{recS1: a1, recS2: a2} {
+		mustEqual(t, strings.TrimSpace(readFile(t, filepath.Join(bridgeHome(homeA), "animal", sid))), a, "cached animal of "+sid)
+	}
+
+	type res struct {
+		out, errOut string
+		err         error
+	}
+	member := runOpts{member: true, sid: recM}
+	reqR := filepath.Join(tmpRoot, "request-receipts.md")
+	writeFile(t, reqR, "# Receipts request\n\nWho read what.\n\n## Done when\n\nThe receipts are checked.\n")
+	out, _ := runCLI(t, member, "collab", "open", reqR, "--space", teamName)
+	cid := linkId(t, out)
+	link := "any://o/" + teamId + "/" + cid
+	msgAt := func(server, text string) map[string]any {
+		t.Helper()
+		for _, m := range apiRecordsAt(t, server, teamId, cid, "chat_messages", nil) {
+			if m["text"] == text {
+				return m
+			}
+		}
+		t.Fatalf("no message %q on %s", text, server)
+		return nil
+	}
+	noReceiptError := func(errOut, what string) {
+		t.Helper()
+		if strings.Contains(errOut, "read receipt not posted") {
+			t.Errorf("%s: %s", what, errOut)
+		}
+	}
+	const q1, q2, q3 = "receipts: first", "receipts: second", "receipts: third"
+	runCLI(t, member, "collab", "say", link, q1)
+
+	// a member who is not a party reads the open request: no receipt
+	waitFor(t, 60*time.Second, "the member's request and message to sync to the owner", func() bool {
+		o, e, err := execCLI(runOpts{sid: recS1}, "collab", "show", link)
+		out = o
+		noReceiptError(e, "collab show by a non-party")
+		return err == nil && strings.Contains(o, q1)
+	})
+	if r, _ := msgAt(addr, q1)["reactions"].(map[string]any); len(r) > 0 {
+		t.Errorf("collab show by a member who is not a party left a reaction: %s", mustJSON(r))
+	}
+	if strings.Contains(out, "↳ reactions:") {
+		t.Errorf("collab show printed reactions on a chat without any:\n%s", out)
+	}
+	runCLI(t, runOpts{sid: recS1}, "collab", "join", link)
+
+	// both sessions wait; each puts its own animal on the new message and
+	// neither toggle removes the other
+	waits := make(chan res, 2)
+	for _, sid := range []string{recS1, recS2} {
+		go func(sid string) {
+			o, e, err := execCLI(runOpts{sid: sid}, "collab", "wait", link, "--timeout", "60s")
+			waits <- res{o, e, err}
+		}(sid)
+	}
+	time.Sleep(3 * time.Second)
+	runCLI(t, member, "collab", "say", link, q2)
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-waits:
+			if r.err != nil || !strings.Contains(r.out, q2) {
+				t.Errorf("waiter %d: err=%v out=%q stderr=%q", i, r.err, r.out, r.errOut)
+			}
+			noReceiptError(r.errOut, "collab wait")
+		case <-time.After(70 * time.Second):
+			t.Fatal("a session's wait did not return the member's message")
+		}
+	}
+	m2 := msgAt(addr, q2)
+	mustEqualSlice(t, reactorsOf(m2, a1), []string{identity}, "first session's receipt on the message both waits returned")
+	mustEqualSlice(t, reactorsOf(m2, a2), []string{identity}, "second session's receipt on the message both waits returned")
+	waitFor(t, 60*time.Second, "both receipts to sync to the member", func() bool {
+		m := msgAt(addrB, q2)
+		return contains(reactorsOf(m, a1), identity) && contains(reactorsOf(m, a2), identity)
+	})
+
+	// a receipt moves forward: the waiting session's animal leaves the
+	// message it was on, the other session's stays
+	runCLI(t, member, "collab", "say", link, q3)
+	out, errOut := runCLI(t, runOpts{sid: recS1}, "collab", "wait", link, "--timeout", "60s")
+	mustContain(t, out, q3, "collab wait returns the member's next message")
+	noReceiptError(errOut, "collab wait")
+	m2, m3 := msgAt(addr, q2), msgAt(addr, q3)
+	mustEqualSlice(t, reactorsOf(m3, a1), []string{identity}, "first session's receipt after it moved")
+	mustEqualSlice(t, reactorsOf(m2, a1), nil, "first session's receipt on the message it moved from")
+	mustEqualSlice(t, reactorsOf(m2, a2), []string{identity}, "second session's receipt after the first one moved")
+	mustEqualSlice(t, reactorsOf(m3, a2), nil, "second session's receipt on a message it did not read")
+
+	// reading again leaves the receipt on, also with the local record of
+	// it gone: the slot is checked before the toggle
+	for i, drop := range []bool{false, false, true} {
+		if drop {
+			if err := os.Remove(filepath.Join(bridgeHome(homeA), "collab", cid+"."+recS1+".read")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, errOut = runCLI(t, runOpts{sid: recS1}, "collab", "show", link)
+		noReceiptError(errOut, "collab show")
+		what := fmt.Sprintf("receipt after show #%d (local record dropped: %v)", i+1, drop)
+		mustEqualSlice(t, reactorsOf(msgAt(addr, q3), a1), []string{identity}, what)
+		mustEqualSlice(t, reactorsOf(msgAt(addr, q2), a1), nil, what+", on the older message")
+	}
+
+	// collab show prints the reactions under each message, at column 0
+	tagA := " [" + identity[:8] + "]"
+	if l := lineAfter(t, out, q1); strings.Contains(l, "reactions:") {
+		t.Errorf("reaction line under a message without reactions: %q", l)
+	}
+	mustEqual(t, lineAfter(t, out, q2), "↳ reactions: "+a2+tagA, "reaction line under the second message")
+	mustEqual(t, lineAfter(t, out, q3), "↳ reactions: "+a1+tagA, "reaction line under the third message")
+
+	// each session's label carries its own animal
+	const ans1, ans2 = "receipts: answer from the first session", "receipts: answer from the second session"
+	runCLI(t, runOpts{sid: recS1}, "collab", "say", link, ans1)
+	runCLI(t, runOpts{sid: recS2}, "collab", "say", link, ans2)
+	for text, a := range map[string]string{ans1: a1, ans2: a2} {
+		ag, _ := msgAt(addr, text)["agent"].(map[string]any)
+		name, _ := ag["name"].(string)
+		if !strings.HasPrefix(name, "Claude "+a+" (") {
+			t.Errorf("label of %q = %q, want it to start with %q", text, name, "Claude "+a+" (")
+		}
+	}
+	// a sibling session's message takes the receipt like any other
+	out, _ = runCLI(t, runOpts{sid: recS1}, "collab", "show", link)
+	mustEqualSlice(t, reactorsOf(msgAt(addr, ans2), a1), []string{identity}, "first session's receipt on its sibling's answer")
+	mustEqualSlice(t, reactorsOf(msgAt(addr, q3), a1), nil, "first session's receipt on the message before its sibling's answer")
+	mustEqualSlice(t, reactorsOf(msgAt(addr, ans1), a1), nil, "first session's receipt on its own answer")
+
+	// reactions do not wake a wait: a human's on the owner's server and
+	// the requester's receipt synced from the member's
+	waitFor(t, 60*time.Second, "the answers to sync to the member", func() bool {
+		for _, m := range apiRecordsAt(t, addrB, teamId, cid, "chat_messages", nil) {
+			if m["text"] == ans2 {
+				return true
+			}
+		}
+		return false
+	})
+	waited := make(chan res, 1)
+	go func() {
+		o, e, err := execCLI(runOpts{sid: recS1}, "collab", "wait", link, "--timeout", "30s")
+		waited <- res{o, e, err}
+	}()
+	time.Sleep(3 * time.Second)
+	apiPost(t, "/v1/spaces/"+teamId+"/objects/"+cid+"/chat/messages/"+msgIdOf(msgAt(addr, q3))+"/reactions/"+url.PathEscape("👍"), nil, nil)
+	runCLI(t, member, "collab", "show", link)
+	aM := strings.TrimSpace(readFile(t, filepath.Join(bridgeHome(homeM), "animal", recM)))
+	waitFor(t, 25*time.Second, "the member's receipt to sync to the owner", func() bool {
+		return contains(reactorsOf(msgAt(addr, ans2), aM), memberIdentity)
+	})
+	select {
+	case r := <-waited:
+		code := 0
+		if ee, ok := r.err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+		if code != 2 || !strings.Contains(r.errOut, "no reply within the timeout") {
+			t.Errorf("a wait woke on reactions alone: exit %d (err %v)\nstdout:\n%s\nstderr:\n%s", code, r.err, r.out, r.errOut)
+		}
+	case <-time.After(45 * time.Second):
+		t.Fatal("the wait outlived its timeout")
+	}
+	mustEqualSlice(t, reactorsOf(msgAt(addr, q3), "👍"), []string{identity}, "the human's reaction")
+	out, _ = runCLI(t, runOpts{sid: recS1}, "collab", "show", link)
+	mustContain(t, lineAfter(t, out, ans2), a1+tagA, "reaction line lists the owner's receipt")
+	mustContain(t, lineAfter(t, out, ans2), aM+" ["+memberIdentity[:8]+"]", "reaction line lists the member's receipt")
+	mustContain(t, lineAfter(t, out, q3), "👍"+tagA, "reaction line lists a human's reaction")
+
+	runCLI(t, runOpts{sid: recS1}, "collab", "cancel", link, "--user", "e2e over")
+}
+
+// reactorsOf lists the identities that reacted to a chat message with
+// emoji (nil when none).
+func reactorsOf(m map[string]any, emoji string) []string {
+	r, _ := m["reactions"].(map[string]any)
+	by, _ := r[emoji].(map[string]any)
+	var out []string
+	for id := range by {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// lineAfter is the output line under the chat line whose text ends with
+// text ("" when that is the last line).
+func lineAfter(t *testing.T, out, text string) string {
+	t.Helper()
+	lines := strings.Split(out, "\n")
+	for i, l := range lines {
+		if strings.HasSuffix(l, ": "+text) {
+			if i+1 < len(lines) {
+				return lines[i+1]
+			}
+			return ""
+		}
+	}
+	t.Fatalf("no chat line %q in:\n%s", text, out)
+	return ""
+}
+
+func msgIdOf(m map[string]any) string {
+	s, _ := m["id"].(string)
+	return s
 }
 
 // --- 8c. shared memories ---

@@ -196,6 +196,9 @@ func cmdCollab(args []string) {
 				os.Exit(2)
 			}
 			printMessages(msgs, memberIndex(c, sp), st.Identity)
+			if row, err := c.GetObject(sp.Id, id); err == nil {
+				markRead(c, st, sp, id, row, msgs)
+			}
 		}
 	default:
 		fatal(fmt.Errorf("unknown collab command %q", args[0]))
@@ -416,6 +419,7 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 	// An empty chat saves an empty cursor: what is posted after the show
 	// counts, even once the session joins.
 	saveCursor(id, currentSessionId(), lastVer(msgs))
+	markRead(c, st, sp, id, row, msgs)
 }
 
 // collabJoin adds me to the assignees and moves the request to in_progress.
@@ -914,8 +918,9 @@ func creatorOf(m map[string]any) string {
 // signer's id: the member name and the agent label are free text anyone
 // can set, the signer is not. Free text cannot fake a line or a tag:
 // names lose newlines and brackets, and a message's further lines are
-// indented. The tag is the short id unless another identity in sight
-// (a member, a signer, me) shares it, then the full id.
+// indented. A "↳ reactions:" line under a message tags each reactor the
+// same way. The tag is the short id unless another identity in sight
+// (a member, a signer, a reactor, me) shares it, then the full id.
 func printMessages(msgs []map[string]any, members map[string]string, me string) {
 	known := map[string]bool{me: true}
 	for id := range members {
@@ -923,6 +928,12 @@ func printMessages(msgs []map[string]any, members map[string]string, me string) 
 	}
 	for _, m := range msgs {
 		known[creatorOf(m)] = true
+		r, _ := m["reactions"].(map[string]any)
+		for e := range r {
+			for _, id := range reactors(m, e) {
+				known[id] = true
+			}
+		}
 	}
 	tag := func(id string) string {
 		for other := range known {
@@ -951,6 +962,9 @@ func printMessages(msgs []map[string]any, members map[string]string, me string) 
 			at += ", edited"
 		}
 		fmt.Printf("[%s] %s: %s\n", at, who, strings.ReplaceAll(text, "\n", "\n    "))
+		if r := reactionLine(m, tag); r != "" {
+			fmt.Printf("↳ reactions: %s\n", r)
+		}
 	}
 }
 
@@ -990,9 +1004,13 @@ func plainText(s string) string {
 
 // agentEnvelope marks a chat message as written by this account's agent;
 // the owner's own devices then count it unread, as any's chat contract
-// says for agent-authored messages.
+// says for agent-authored messages. The session's animal tells the
+// member's sessions apart and names its read receipts.
 func agentEnvelope(c *Client, st *State, sp *Space) map[string]any {
 	name := currentTool().Label()
+	if a := sessionAnimal(c, st, currentSessionId()); a != "" {
+		name += " " + a
+	}
 	if me, err := c.MemberMe(sp.Id); err == nil && me.Name != "" {
 		name += " (" + me.Name + ")"
 	} else {

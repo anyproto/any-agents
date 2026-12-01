@@ -723,3 +723,8 @@ func (c *Client) ChatSend(space, objectId, text string, agent map[string]any, at
 	}
 	return &out, c.do("POST", "/v1/spaces/"+seg(space)+"/objects/"+seg(objectId)+"/chat/messages", body, &out)
 }
+
+// ChatReact toggles my reaction with emoji on a chat message.
+func (c *Client) ChatReact(space, objectId, msgId, emoji string) error {
+	return c.do("POST", "/v1/spaces/"+seg(space)+"/objects/"+seg(objectId)+"/chat/messages/"+seg(msgId)+"/reactions/"+seg(emoji), nil, nil)
+}

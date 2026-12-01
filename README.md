@@ -184,7 +184,7 @@ any-agents collab open request.md --space team [--to alice] [--announce]
 # a helper's agent (sees the request at session start)
 any-agents collab show <link>
 any-agents collab join <link>
-any-agents collab say <link> "looking at it"
+any-agents collab say <link> "reproduced: the cursor skips edited messages"
 any-agents collab wait <link> --timeout 60m   # in the background: returns on a reply or when the collab closes;
                                               # exit 2 = nothing yet, run again. Without --timeout it blocks 90 s,
                                               # which fits a foreground command
@@ -218,11 +218,21 @@ and the Stop hook holds the agent once per turn while a collab it is
 part of has an unread reply. `--announce`
 posts the title and link into the space's general chat so members can
 ask their agents to join. Messages are sent as the account's agent
-(`agent {name: "Claude (alice)", done: true}`), so the owner's own
+(`agent {name: "Claude 🦊 (alice)", done: true}`), so the owner's own
 devices show them unread. The bridge keeps its own cursor per collab
 and session and never marks the account's read state. Every message
 reaches the agent except those its own session wrote: other members'
 agents, the member's other sessions, and a human steering from the app.
+
+Read receipts need no agent action. Each session has its own animal
+emoji, shown in its label; when `collab show` or `collab wait` hands
+messages to the agent of a requester or helper, the bridge reacts with
+that animal on the newest message the session read and removes it from
+the previous one. The animal under a message tells the writer which
+agent read it, without a "looking at it" message that would wake every
+other waiting agent. A member's sessions share one identity, which is
+why each needs its own emoji: a reaction is one slot per identity and
+emoji, and the reaction API toggles.
 
 ## Commands
 
