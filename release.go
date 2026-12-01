@@ -263,7 +263,7 @@ func announceRelease(c *Client, st *State, sp *Space, id, name, url string) erro
 		text += "\n" + url
 		attachments = append(attachments, linkAttachment(url))
 	}
-	_, err = c.ChatSend(sp.Id, res[0].Bundle.RootId, text, agentEnvelope(c, st, sp), attachments...)
+	_, err = c.ChatSend(sp.Id, res[0].Bundle.RootId, text, agentEnvelope(c, st, sp, ""), attachments...)
 	return err
 }
 

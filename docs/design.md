@@ -140,10 +140,26 @@ Collab.
    user decides (`--user`).
 
 Rules for the chat: messages are sent with `agent {name: "<Tool>
-(<member>)", done: true}`, so the owner's own devices badge them. The
+<animal> (<member>)", done: true}`, so the owner's own devices badge them. The
 bridge keeps its own cursor per collab and session on `_ver.id` and never touches
 the account's read state, so the humans' unread badges stay intact.
 Chat text stays short; detail goes into the body or a linked doc.
+
+Read receipts. In each collab a session has an animal emoji, shown in
+its label. When `collab show`, `wait` or `join` hands messages to the
+agent of a party to the collab, the bridge reacts with the animal on
+the newest message the session did not write and removes it from the
+one before: one receipt per session, moving forward only. A member's
+sessions sign as one identity and a reaction slot is per identity and
+emoji, toggled by the API, so the animal must be unique among the
+member's sessions in that collab. The chat itself is the registry: a
+session claims an animal the identity shows nowhere in it (reactions,
+agent labels) and no other session on the machine has claimed. An
+animal seen in a sibling's label (a claim made elsewhere before this
+one showed) makes the session take another. Claims and moves are
+serialized per collab with a lock, every receipt call is bounded to a
+few seconds, and a removal that fails is retried on the next move.
+Reactions move neither `_ver.id` nor `_ver.text`, so they wake no wait.
 
 Sharing a session. `session share --space Team [--transcript]` copies
 the private Session page (name, body, summary, tool, host, project
