@@ -195,10 +195,10 @@ func cmdCollab(args []string) {
 				fmt.Fprintln(os.Stderr, "any-agents: no reply within the timeout")
 				os.Exit(2)
 			}
-			printMessages(msgs, memberIndex(c, sp), st.Identity)
-			if row, err := c.GetObject(sp.Id, id); err == nil {
+			if row, err := quickClient(c).GetObject(sp.Id, id); err == nil {
 				markRead(c, st, sp, id, row, msgs)
 			}
+			printMessages(msgs, memberIndex(c, sp), st.Identity)
 		}
 	default:
 		fatal(fmt.Errorf("unknown collab command %q", args[0]))
@@ -309,7 +309,7 @@ func announceCollab(c *Client, st *State, sp *Space, id, name string) error {
 		return fmt.Errorf("no general chat in %s", sp.Name)
 	}
 	text := fmt.Sprintf("Help wanted: %s\n%s\n`any-agents collab join %s`", name, globalLink(sp.Id, id), globalLink(sp.Id, id))
-	_, err = c.ChatSend(sp.Id, res[0].Bundle.RootId, text, agentEnvelope(c, st, sp), linkAttachment(globalLink(sp.Id, id)))
+	_, err = c.ChatSend(sp.Id, res[0].Bundle.RootId, text, agentEnvelope(c, st, sp, ""), linkAttachment(globalLink(sp.Id, id)))
 	return err
 }
 
@@ -415,11 +415,11 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 	if len(msgs) == 0 {
 		fmt.Println("(no messages yet)")
 	}
+	markRead(c, st, sp, id, row, msgs)
 	printMessages(msgs, members, st.Identity)
 	// An empty chat saves an empty cursor: what is posted after the show
 	// counts, even once the session joins.
 	saveCursor(id, currentSessionId(), lastVer(msgs))
-	markRead(c, st, sp, id, row, msgs)
 }
 
 // collabJoin adds me to the assignees and moves the request to in_progress.
@@ -437,13 +437,29 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 	// A session that read the collab keeps its cursor, so nothing posted
 	// since `collab show` is lost; on a machine that never read it the
 	// cursor starts here. Taken first: a failed read leaves no half join.
-	if err := ensureCursor(c, st, sp, id, currentSessionId()); err != nil {
+	sid := currentSessionId()
+	shown, read := readCursor(cursorPath(id, sid))
+	if err := ensureCursor(c, st, sp, id, sid); err != nil {
 		return err
 	}
 	if err := c.SetProperties(sp.Id, id, t, props(sp, "collab", pp)); err != nil {
 		return err
 	}
 	fmt.Printf("%s  joined\n", globalLink(sp.Id, id))
+	if read && sid != "" {
+		// What the session read before joining gets its receipt now.
+		qc := quickClient(c)
+		joined, err := qc.GetObject(sp.Id, id)
+		if msgs, merr := chatTail(qc, sp, id, 50); err == nil && merr == nil {
+			var seen []map[string]any
+			for _, m := range msgs {
+				if verOf(m) <= shown {
+					seen = append(seen, m)
+				}
+			}
+			markRead(c, st, sp, id, joined, seen)
+		}
+	}
 	return nil
 }
 
@@ -461,7 +477,7 @@ func collabSay(c *Client, st *State, sp *Space, id, text string) error {
 	}
 	key := textKey(text)
 	recordPosted(id, sid, key, strconv.FormatInt(time.Now().Unix(), 10))
-	res, err := c.ChatSend(sp.Id, id, text, agentEnvelope(c, st, sp))
+	res, err := c.ChatSend(sp.Id, id, text, agentEnvelope(c, st, sp, collabAnimal(c, st, sp, id)))
 	if err != nil {
 		return err
 	}
@@ -1004,12 +1020,12 @@ func plainText(s string) string {
 
 // agentEnvelope marks a chat message as written by this account's agent;
 // the owner's own devices then count it unread, as any's chat contract
-// says for agent-authored messages. The session's animal tells the
-// member's sessions apart and names its read receipts.
-func agentEnvelope(c *Client, st *State, sp *Space) map[string]any {
+// says for agent-authored messages. In a collab the session's animal
+// tells the member's sessions apart and names its read receipts.
+func agentEnvelope(c *Client, st *State, sp *Space, animal string) map[string]any {
 	name := currentTool().Label()
-	if a := sessionAnimal(c, st, currentSessionId()); a != "" {
-		name += " " + a
+	if animal != "" {
+		name += " " + animal
 	}
 	if me, err := c.MemberMe(sp.Id); err == nil && me.Name != "" {
 		name += " (" + me.Name + ")"

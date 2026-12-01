@@ -17,7 +17,7 @@ import (
 
 const (
 	version      = "0.5.0"
-	setupVersion = 9 // bump to force a full re-ensure on every machine
+	setupVersion = 8 // bump to force a full re-ensure on every machine
 
 	// pageType is any's built-in document type every collection member has.
 	pageType = "page"

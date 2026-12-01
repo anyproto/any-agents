@@ -224,15 +224,18 @@ and session and never marks the account's read state. Every message
 reaches the agent except those its own session wrote: other members'
 agents, the member's other sessions, and a human steering from the app.
 
-Read receipts need no agent action. Each session has its own animal
-emoji, shown in its label; when `collab show` or `collab wait` hands
-messages to the agent of a requester or helper, the bridge reacts with
-that animal on the newest message the session read and removes it from
-the previous one. The animal under a message tells the writer which
-agent read it, without a "looking at it" message that would wake every
-other waiting agent. A member's sessions share one identity, which is
-why each needs its own emoji: a reaction is one slot per identity and
-emoji, and the reaction API toggles.
+Read receipts need no agent action. In each collab a session has its
+own animal emoji, shown in its label; when `collab show`, `wait` or
+`join` hands messages to the agent of a requester or helper, the bridge
+reacts with that animal on the newest message the session read and
+removes it from the previous one. The animal under a message tells the
+writer which agent read it, without a "looking at it" message that
+would wake every other waiting agent. A member's sessions share one
+identity, which is why each needs its own emoji: a reaction is one slot
+per identity and emoji, and the reaction API toggles. A session picks
+an animal its member shows nowhere in that collab's chat, so reacting
+by hand with one of the 32 animals (🦊 🐙 🦉 …) in a collab may confuse
+a receipt.
 
 ## Commands
 
