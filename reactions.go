@@ -20,11 +20,23 @@ import (
 // per identity and emoji, toggled by the API, so two sessions sharing an
 // animal in one collab would remove each other's receipts. The chat
 // itself shows which animals the identity already uses there (labels and
-// reactions), so a session claims one nobody shows. Animals carry no
-// meaning, unlike 👀 or 👍 a human may add.
+// reactions), so a session claims one nobody shows. The palette is every
+// animal in Unicode's emoji data up to 15.1 (body parts, traces and the
+// microbe left out; newer ones still render as a blank box on many
+// devices), in fully-qualified form, as an emoji picker sends them.
+// Animals carry no meaning, unlike 👀 or 👍 a human may add.
 var animals = []string{
-	"🦊", "🐙", "🦉", "🐝", "🦀", "🐢", "🐬", "🦁", "🐼", "🐨", "🐸", "🐧", "🦄", "🐳", "🦋", "🐌",
-	"🦔", "🦒", "🦓", "🐘", "🦘", "🦩", "🦦", "🦥", "🦜", "🦚", "🐞", "🦈", "🐊", "🦇", "🐺", "🦌",
+	"🐵", "🐒", "🦍", "🦧", "🐶", "🐕", "🦮", "🐕‍🦺", "🐩", "🐺", "🦊", "🦝",
+	"🐱", "🐈", "🐈‍⬛", "🦁", "🐯", "🐅", "🐆", "🐴", "🫎", "🫏", "🐎", "🦄",
+	"🦓", "🦌", "🦬", "🐮", "🐂", "🐃", "🐄", "🐷", "🐖", "🐗", "🐏", "🐑",
+	"🐐", "🐪", "🐫", "🦙", "🦒", "🐘", "🦣", "🦏", "🦛", "🐭", "🐁", "🐀",
+	"🐹", "🐰", "🐇", "🐿️", "🦫", "🦔", "🦇", "🐻", "🐻‍❄️", "🐨", "🐼", "🦥",
+	"🦦", "🦨", "🦘", "🦡", "🦃", "🐔", "🐓", "🐣", "🐤", "🐥", "🐦", "🐧",
+	"🕊️", "🦅", "🦆", "🦢", "🦉", "🦤", "🦩", "🦚", "🦜", "🐦‍⬛", "🪿", "🐦‍🔥",
+	"🐸", "🐊", "🐢", "🦎", "🐍", "🐲", "🐉", "🦕", "🦖", "🐳", "🐋", "🐬",
+	"🦭", "🐟", "🐠", "🐡", "🦈", "🐙", "🪸", "🪼", "🦀", "🦞", "🦐", "🦑",
+	"🦪", "🐌", "🦋", "🐛", "🐜", "🐝", "🪲", "🐞", "🦗", "🪳", "🕷️", "🦂",
+	"🦟", "🪰", "🪱",
 }
 
 // receiptBudget bounds each server call of a receipt: it is best effort

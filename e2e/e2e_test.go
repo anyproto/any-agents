@@ -1990,10 +1990,11 @@ func testCollabMember(t *testing.T) {
 
 // Two sessions of the owner and one of the member. recS1 and recS2 hash
 // to the same animal: in one collab the second gets another only by
-// seeing the first's claim.
+// seeing the first's claim. TestE2ESessionsShareFirstPick keeps them so
+// when the palette changes.
 const (
 	recS1 = "e2e00004-4444-4444-8444-dddddddddddd"
-	recS2 = "e2e00005-5555-4555-8555-000000000014"
+	recS2 = "e2e00005-5555-4555-8555-000000000257"
 	recM  = "e2e00006-6666-4666-8666-eeeeeeeeeeee"
 )
 
@@ -2269,6 +2270,43 @@ func testCollabReceipts(t *testing.T) {
 	mustContain(t, lineAfter(t, out, ans2), a1+tagA, "reaction line lists the owner's receipt")
 	mustContain(t, lineAfter(t, out, ans2), aM+" ["+memberIdentity[:8]+"]", "reaction line lists the member's receipt")
 	mustEqual(t, lineAfter(t, out, q3), "↳ reactions: 👍"+tagA, "reaction line lists a human's reaction")
+
+	// animals of several code points (a ZWJ sequence, a VS16 form) make
+	// the round trip: claimed, reacted under that exact key, printed,
+	// labelled, and removed again when the receipt moves
+	const cat, spider = "🐈‍⬛", "🕷️"
+	const catSid, spiderSid = "e2e00007-7777-4777-8777-ffffffffffff", "e2e00008-8888-4888-8888-000000000000"
+	const catSay, spiderSay = "receipts: from the black cat session", "receipts: from the spider session"
+	exactKey := func(m map[string]any, emoji, what string) {
+		t.Helper()
+		mustEqualSlice(t, reactorsOf(m, emoji), []string{identity}, what)
+		r, _ := m["reactions"].(map[string]any)
+		for k := range r {
+			if k != emoji && strings.ContainsRune(k, []rune(emoji)[0]) {
+				t.Errorf("%s: reaction key %q next to %q", what, k, emoji)
+			}
+		}
+	}
+	for _, seed := range []struct{ sid, animal, prev, say string }{{catSid, cat, ans2, catSay}, {spiderSid, spider, catSay, spiderSay}} {
+		o := runOpts{sid: seed.sid}
+		writeFile(t, receiptFilePath(homeA, cid, seed.sid), mustJSON(receiptFile{Animal: seed.animal}))
+		out, errOut = runCLI(t, o, "collab", "show", link)
+		noReceiptError(errOut, "collab show with a seeded claim")
+		exactKey(msgAt(addr, seed.prev), seed.animal, seed.animal+" receipt in the chat record")
+		mustContain(t, lineAfter(t, out, seed.prev), seed.animal+tagA, seed.animal+" in the reaction line")
+		runCLI(t, o, "collab", "say", link, seed.say)
+		ag, _ := msgAt(addr, seed.say)["agent"].(map[string]any)
+		if name, _ := ag["name"].(string); !strings.HasPrefix(name, "Claude "+seed.animal+" (") {
+			t.Errorf("label with a seeded %s = %q, want it to start with %q", seed.animal, name, "Claude "+seed.animal+" (")
+		}
+		mustEqual(t, loadReceiptFile(t, homeA, cid, seed.sid).Animal, seed.animal, "seeded claim after the say")
+	}
+	out, errOut = runCLI(t, runOpts{sid: catSid}, "collab", "wait", link, "--timeout", "30s")
+	noReceiptError(errOut, "collab wait")
+	mustEqual(t, lineAfter(t, out, spiderSay), "↳ reactions: "+cat+tagA, "reaction line under the message the cat session's wait returned")
+	exactKey(msgAt(addr, spiderSay), cat, "cat receipt after it moved")
+	mustEqualSlice(t, reactorsOf(msgAt(addr, ans2), cat), nil, "cat receipt on the message it moved from")
+	exactKey(msgAt(addr, catSay), spider, "spider receipt after the cat's moved")
 }
 
 // reactorsOf lists the identities that reacted to a chat message with

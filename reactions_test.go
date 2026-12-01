@@ -4,19 +4,23 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"unicode/utf8"
 )
 
-func TestAnimalsAreDistinctSingleEmoji(t *testing.T) {
+// Every animal is distinct, fits the server's 64-byte emoji limit and
+// is read back from an agent label as itself.
+func TestAnimalsPalette(t *testing.T) {
 	seen := map[string]bool{}
 	for _, a := range animals {
-		if utf8.RuneCountInString(a) != 1 {
-			t.Errorf("%q is not one code point", a)
+		if a == "" || len(a) > 64 || strings.ContainsAny(a, " ()") {
+			t.Errorf("%q is not a usable reaction", a)
 		}
 		if seen[a] {
 			t.Errorf("%q twice", a)
 		}
 		seen[a] = true
+		if got := labelAnimal(agentMsg("m", "v", "me", "Claude "+a+" (alice)")); got != a {
+			t.Errorf("label with %q reads back %q", a, got)
+		}
 	}
 }
 
@@ -169,5 +173,14 @@ func TestPrintMessagesReactions(t *testing.T) {
 	}
 	if strings.Contains(lines[3], "reactions") {
 		t.Fatal("a reactions line for a message without reactions")
+	}
+}
+
+// The e2e receipts test relies on its two owner sessions picking the
+// same animal first; a palette change needs new ids there.
+func TestE2ESessionsShareFirstPick(t *testing.T) {
+	a := pickAnimal("e2e00004-4444-4444-8444-dddddddddddd", nil)
+	if b := pickAnimal("e2e00005-5555-4555-8555-000000000257", nil); a != b {
+		t.Fatalf("recS1 picks %s, recS2 %s: update recS2 in e2e/e2e_test.go", a, b)
 	}
 }

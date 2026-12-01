@@ -234,7 +234,7 @@ would wake every other waiting agent. A member's sessions share one
 identity, which is why each needs its own emoji: a reaction is one slot
 per identity and emoji, and the reaction API toggles. A session picks
 an animal its member shows nowhere in that collab's chat, so reacting
-by hand with one of the 32 animals (🦊 🐙 🦉 …) in a collab may confuse
+by hand with an animal emoji (🦊 🐙 🦉 …) in a collab may confuse
 a receipt.
 
 ## Commands
