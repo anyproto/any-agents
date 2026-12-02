@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -116,6 +117,10 @@ func TestWaitLastAttemptRuns(t *testing.T) {
 		if time.Now().Before(back) {
 			w.WriteHeader(503)
 			_, _ = w.Write([]byte(`{"error":{"code":"server.unavailable","message":"x"}}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/subscribe") {
+			serveStream(w, r, nil)
 			return
 		}
 		_, _ = w.Write([]byte(`{}`))

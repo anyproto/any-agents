@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sync/atomic"
+	"time"
+)
+
+// sseFrame is one server-sent event of a /query/subscribe stream.
+type sseFrame struct {
+	event string
+	data  []byte
+}
+
+// eventStream is an open windowed live view (any's docs/04-events.md).
+// frames closes when the stream ends; err then says why.
+type eventStream struct {
+	frames chan sseFrame
+	err    error
+	cancel context.CancelFunc
+}
+
+func (s *eventStream) Close() { s.cancel() }
+
+// awaitSnapshot reads through the snapshot frame: from there on every
+// change reaches the stream.
+func (s *eventStream) awaitSnapshot(timeout time.Duration) error {
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	for {
+		select {
+		case f, ok := <-s.frames:
+			if !ok {
+				return s.err
+			}
+			if f.event == "snapshot" {
+				return nil
+			}
+		case <-t.C:
+			return &streamEndError{"no snapshot within " + timeout.String()}
+		}
+	}
+}
+
+// streamEndError: the stream ended in a way that means "open a fresh
+// one": the server restarted, logged out or dropped the subscription, the
+// connection was cut, or it went silent past the keepalives.
+type streamEndError struct{ reason string }
+
+func (e *streamEndError) Error() string { return "event stream ended: " + e.reason }
+
+// errObjectDeleted: the object behind a per-object stream is gone.
+var errObjectDeleted = errors.New("object deleted")
+
+// streamStall bounds a stream's silence: the server sends a keepalive
+// every 25s, so a longer one is a hung app.
+var streamStall = 60 * time.Second
+
+// Subscribe opens a windowed live view (POST …/query/subscribe) whose
+// frames arrive until it is closed, the server ends it or it stalls. Only
+// the open is bounded by openTimeout; an error before the stream commits
+// is the usual *apiError.
+func (c *Client) Subscribe(path string, q Query, openTimeout time.Duration) (*eventStream, error) {
+	b, err := json.Marshal(q)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, "POST", c.base+path, bytes.NewReader(b))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	open := time.AfterFunc(openTimeout, cancel)
+	// The client's own timeout would cut the stream.
+	resp, err := (&http.Client{Transport: c.hc.Transport}).Do(req)
+	open.Stop()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		return nil, decodeError(resp.StatusCode, data)
+	}
+	s := &eventStream{frames: make(chan sseFrame), cancel: cancel}
+	go s.read(ctx, resp.Body)
+	return s, nil
+}
+
+// read parses the SSE wire into frames; keepalive comments only feed the
+// stall watchdog, which never counts time spent waiting for the reader.
+func (s *eventStream) read(ctx context.Context, body io.ReadCloser) {
+	defer close(s.frames)
+	defer body.Close()
+	var stalled atomic.Bool
+	wd := time.AfterFunc(streamStall, func() { stalled.Store(true); s.cancel() })
+	defer wd.Stop()
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 64<<10), 32<<20)
+	var f sseFrame
+	var data [][]byte
+	for sc.Scan() {
+		wd.Reset(streamStall)
+		line := sc.Bytes()
+		switch {
+		case len(line) == 0:
+			if f.event == "" && data == nil {
+				continue
+			}
+			f.data = bytes.Join(data, []byte("\n"))
+			if f.event == "closed" {
+				s.err = closedError(f.data)
+				return
+			}
+			wd.Stop()
+			select {
+			case s.frames <- f:
+			case <-ctx.Done():
+			}
+			wd.Reset(streamStall)
+			f, data = sseFrame{}, nil
+		case line[0] == ':':
+		default:
+			field, value, _ := bytes.Cut(line, []byte(":"))
+			value = bytes.TrimPrefix(value, []byte(" "))
+			switch string(field) {
+			case "event":
+				f.event = string(value)
+			case "data":
+				data = append(data, bytes.Clone(value))
+			}
+		}
+	}
+	switch {
+	case stalled.Load():
+		s.err = &streamEndError{"silent for " + streamStall.String()}
+	case sc.Err() != nil:
+		s.err = &streamEndError{sc.Err().Error()}
+	default:
+		s.err = &streamEndError{"cut without a closed frame"}
+	}
+}
+
+// closedError maps a closed frame to why the stream ended: the object is
+// gone, the open failed (the frame carries the error envelope), or the
+// server asks for a fresh stream.
+func closedError(data []byte) error {
+	var c struct {
+		Reason  string `json:"reason"`
+		Status  int    `json:"status"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(data, &c)
+	switch c.Reason {
+	case "object_deleted":
+		return errObjectDeleted
+	case "open_failed":
+		return &apiError{Status: c.Status, Code: c.Code, Message: c.Message}
+	}
+	return &streamEndError{c.Reason}
+}

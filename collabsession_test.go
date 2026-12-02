@@ -121,10 +121,14 @@ func TestOwnPostsBySession(t *testing.T) {
 	}
 }
 
-// chatServer answers every chat read with msgs and every object read
-// with an open collab.
+// chatServer answers every chat read with msgs, every object read with
+// an open collab, and every subscribe with a view that never changes.
 func chatServer(t *testing.T, msgs []map[string]any) *Client {
 	return newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/subscribe") {
+			serveStream(w, r, nil)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/query") {
 			_ = json.NewEncoder(w).Encode(map[string]any{"records": msgs})
 			return

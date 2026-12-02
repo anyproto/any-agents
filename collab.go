@@ -643,9 +643,11 @@ func rediscoverAddr(st *State) string {
 	return ""
 }
 
-// collabWait polls the chat until a message newer than the session's
-// cursor arrives (by default one this session did not write: the
-// member's other sessions count as others), or the timeout passes.
+// collabWait waits for a message newer than the session's cursor (by
+// default one this session did not write: the member's other sessions
+// count as others), the collab's close, or the timeout. It holds two
+// event streams, the chat after the cursor and the collab once closed,
+// and reads only when one of them changes.
 func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duration, all bool) ([]map[string]any, string, error) {
 	deadline := time.Now().Add(timeout)
 	sid := currentSessionId()
@@ -669,12 +671,13 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 	_, haveCursor := readCursor(cursorPath(id, sid))
 	var cursor string
 	cursorRead := false
-	// A restarting server (network error, 502-504, 401 auth.required) is
-	// waited out silently: exiting would wake the agent for nothing. Backoff
-	// 2s doubling to 30s with jitter, reset on success. The outage is given
-	// maxOutage in all (and never past the deadline): a restart is over by
-	// then, a longer one means the app is closed and the agent should know.
-	// The attempt after the last sleep still runs; only its failure gives up.
+	// A restarting server (network error, 502-504, 401 auth.required, a
+	// stream it ends) is waited out silently: exiting would wake the agent
+	// for nothing. Backoff 2s doubling to 30s with jitter, reset on
+	// success. The outage is given maxOutage in all (and never past the
+	// deadline): a restart is over by then, a longer one means the app is
+	// closed and the agent should know. The attempt after the last sleep
+	// still runs; only its failure gives up.
 	var downSince time.Time
 	delay := 2 * time.Second
 	down := func(err error) error {
@@ -713,29 +716,49 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		}
 		return true, down(err)
 	}
-	for {
-		// One poll never outlives the wait or a stuck server: a hung app
-		// (not a restart) would otherwise hold a request for the 90s client
-		// timeout.
-		pollFor := pollTimeout
-		if left := time.Until(deadline); left < pollFor {
-			pollFor = left
+	// req bounds one request by pollTimeout and the wait: a hung app (not
+	// a restart) would otherwise hold it for the 90s client timeout.
+	req := func() *Client {
+		d := pollTimeout
+		if left := time.Until(deadline); left < d {
+			d = left
 		}
-		if pollFor < time.Second {
-			pollFor = time.Second
+		if d < time.Second {
+			d = time.Second
 		}
-		pc := *c
-		pc.hc = &http.Client{Transport: c.hc.Transport, Timeout: pollFor}
+		rc := *c
+		rc.hc = &http.Client{Transport: c.hc.Transport, Timeout: d}
+		return &rc
+	}
+	// read takes the messages after the cursor and moves the cursor past
+	// them, until one to report turns up or the chat is read out.
+	read := func() ([]map[string]any, error) {
+		for {
+			msgs, err := chatSince(req(), sp, id, cursor, 50)
+			if err != nil {
+				return nil, err
+			}
+			out := msgs
+			if !all {
+				out = unseen(msgs, ownPostsOf(id, sid), st.Identity)
+			}
+			if len(msgs) > 0 {
+				cursor = lastVer(msgs)
+				if saved, _ := loadCursor(id, sid); cursor > saved {
+					saveCursor(id, sid, cursor)
+				}
+			}
+			if len(out) > 0 || len(msgs) < 50 {
+				return out, nil
+			}
+		}
+	}
+	// watch opens both streams before the first read, so a change after a
+	// read always wakes the next one.
+	watch := func() ([]map[string]any, string, error) {
 		if !haveCursor {
-			if err := ensureCursor(&pc, st, sp, id, sid); err != nil {
-				retry, derr := fail(err)
-				if !retry {
-					return nil, "", err
-				}
-				if derr != nil {
-					return nil, "", derr
-				}
-				continue
+			if err := ensureCursor(req(), st, sp, id, sid); err != nil {
+				return nil, "", err
 			}
 			haveCursor = true
 		}
@@ -745,58 +768,78 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			cursor, _ = loadCursor(id, sid)
 			cursorRead = true
 		}
-		msgs, err := chatSince(&pc, sp, id, cursor, 50)
+		chat, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/query/subscribe", Query{
+			ObjectId: id, Dataset: "chat_messages", Filter: sinceFilter(cursor), Sort: []string{"_ver.id", "id"},
+		}, pollTimeout)
 		if err != nil {
-			retry, derr := fail(err)
-			if !retry {
+			return nil, "", err
+		}
+		defer chat.Close()
+		shut, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/objects/query/subscribe", Query{
+			Filter: map[string]any{"id": id, propPath(sp, "collab", "status"): map[string]any{"$in": []string{"done", "canceled"}}},
+			Sort:   []string{"id"},
+			Limit:  1,
+		}, pollTimeout)
+		if err != nil {
+			return nil, "", err
+		}
+		defer shut.Close()
+		for _, s := range []*eventStream{chat, shut} {
+			if err := s.awaitSnapshot(pollTimeout); err != nil {
 				return nil, "", err
 			}
-			if derr != nil {
-				return nil, "", derr
-			}
-			continue
 		}
 		if !downSince.IsZero() {
-			// Back up: resume only once it is verified to be my account. The
-			// chat answer is dropped and fetched again after the check.
-			acc, aerr := pc.Account()
-			if aerr != nil {
-				retry, derr := fail(aerr)
-				if !retry {
-					return nil, "", aerr
-				}
-				if derr != nil {
-					return nil, "", derr
-				}
-				continue
+			// Back up: resume only once it is verified to be my account.
+			acc, err := req().Account()
+			if err != nil {
+				return nil, "", err
 			}
 			if st.Identity != "" && acc.Id != st.Identity {
 				return nil, "", fmt.Errorf("the server now runs another account (%s, expected %s); not resuming", shortId(acc.Id), shortId(st.Identity))
 			}
 			downSince = time.Time{}
 			delay = 2 * time.Second
-			continue
 		}
-		out := msgs
-		if !all {
-			out = unseen(msgs, ownPostsOf(id, sid), st.Identity)
-		}
-		if len(msgs) > 0 {
-			cursor = lastVer(msgs)
-			if saved, _ := loadCursor(id, sid); cursor > saved {
-				saveCursor(id, sid, cursor)
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		for {
+			out, err := read()
+			if err != nil || len(out) > 0 {
+				return out, "", err
+			}
+			if s := closed(req()); s != "" {
+				return nil, s, nil
+			}
+			select {
+			case _, ok := <-chat.frames:
+				if !ok {
+					return nil, "", chat.err
+				}
+			case _, ok := <-shut.frames:
+				if !ok {
+					return nil, "", shut.err
+				}
+			case <-timer.C:
+				return nil, "", nil
 			}
 		}
-		if len(out) > 0 {
-			return out, "", nil
+	}
+	for {
+		out, closedAs, err := watch()
+		if err == nil {
+			return out, closedAs, nil
 		}
-		if s := closed(&pc); s != "" {
-			return nil, s, nil
+		if errors.Is(err, errObjectDeleted) {
+			return nil, "", fmt.Errorf("collab %s was deleted", globalLink(sp.Id, id))
 		}
-		if time.Now().After(deadline) {
-			return nil, "", nil
+		retry, derr := fail(err)
+		if !retry {
+			return nil, "", err
 		}
-		time.Sleep(2 * time.Second)
+		if derr != nil {
+			return nil, "", derr
+		}
 	}
 }
 
@@ -896,15 +939,20 @@ func msgIdOf(m map[string]any) string {
 
 // chatSince reads messages after a version cursor, oldest first.
 func chatSince(c *Client, sp *Space, objectId, cursor string, limit int) ([]map[string]any, error) {
-	var filter map[string]any
-	if cursor != "" {
-		// _ver.id is the creation version; an edit moves _ver.text only.
-		filter = map[string]any{"$or": []any{
-			map[string]any{"_ver.id": map[string]any{"$gt": cursor}},
-			map[string]any{"_ver.text": map[string]any{"$gt": cursor}},
-		}}
+	return c.QueryRecords(sp.Id, objectId, "chat_messages", sinceFilter(cursor), []string{"_ver.id"}, limit)
+}
+
+// sinceFilter matches the messages posted or edited after a version
+// cursor; nil (every message) for an empty one.
+func sinceFilter(cursor string) map[string]any {
+	if cursor == "" {
+		return nil
 	}
-	return c.QueryRecords(sp.Id, objectId, "chat_messages", filter, []string{"_ver.id"}, limit)
+	// _ver.id is the creation version; an edit moves _ver.text only.
+	return map[string]any{"$or": []any{
+		map[string]any{"_ver.id": map[string]any{"$gt": cursor}},
+		map[string]any{"_ver.text": map[string]any{"$gt": cursor}},
+	}}
 }
 
 // chatTail reads the newest n messages, oldest first.
