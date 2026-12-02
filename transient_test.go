@@ -120,7 +120,7 @@ func TestWaitLastAttemptRuns(t *testing.T) {
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/subscribe") {
-			serveStream(w, r, nil)
+			serveStream(w, r, "[]", nil)
 			return
 		}
 		_, _ = w.Write([]byte(`{}`))

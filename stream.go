@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync/atomic"
@@ -28,22 +29,22 @@ type eventStream struct {
 
 func (s *eventStream) Close() { s.cancel() }
 
-// awaitSnapshot reads through the snapshot frame: from there on every
-// change reaches the stream.
-func (s *eventStream) awaitSnapshot(timeout time.Duration) error {
+// awaitSnapshot reads through the snapshot frame and returns it: from
+// there on every change reaches the stream.
+func (s *eventStream) awaitSnapshot(timeout time.Duration) (sseFrame, error) {
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	for {
 		select {
 		case f, ok := <-s.frames:
 			if !ok {
-				return s.err
+				return sseFrame{}, s.err
 			}
 			if f.event == "snapshot" {
-				return nil
+				return f, nil
 			}
 		case <-t.C:
-			return &streamEndError{"no snapshot within " + timeout.String()}
+			return sseFrame{}, &streamEndError{"no snapshot within " + timeout.String()}
 		}
 	}
 }
@@ -61,6 +62,9 @@ var errObjectDeleted = errors.New("object deleted")
 // streamStall bounds a stream's silence: the server sends a keepalive
 // every 25s, so a longer one is a hung app.
 var streamStall = 60 * time.Second
+
+// maxFrameLine caps one line of a frame.
+var maxFrameLine = 32 << 20
 
 // Subscribe opens a windowed live view (POST …/query/subscribe) whose
 // frames arrive until it is closed, the server ends it or it stalls. Only
@@ -107,7 +111,7 @@ func (s *eventStream) read(ctx context.Context, body io.ReadCloser) {
 	wd := time.AfterFunc(streamStall, func() { stalled.Store(true); s.cancel() })
 	defer wd.Stop()
 	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 64<<10), 32<<20)
+	sc.Buffer(make([]byte, 0, min(64<<10, maxFrameLine)), maxFrameLine)
 	var f sseFrame
 	var data [][]byte
 	for sc.Scan() {
@@ -145,6 +149,9 @@ func (s *eventStream) read(ctx context.Context, body io.ReadCloser) {
 	switch {
 	case stalled.Load():
 		s.err = &streamEndError{"silent for " + streamStall.String()}
+	case errors.Is(sc.Err(), bufio.ErrTooLong):
+		// A reopen would read the same frame again.
+		s.err = fmt.Errorf("event stream frame over %d bytes: %w", maxFrameLine, sc.Err())
 	case sc.Err() != nil:
 		s.err = &streamEndError{sc.Err().Error()}
 	default:

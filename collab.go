@@ -651,17 +651,6 @@ func rediscoverAddr(st *State) string {
 func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duration, all bool) ([]map[string]any, string, error) {
 	deadline := time.Now().Add(timeout)
 	sid := currentSessionId()
-	closed := func(c *Client) string {
-		row, err := c.GetObject(sp.Id, id)
-		if err != nil {
-			return ""
-		}
-		switch s := choiceOf(row, sp.owner("collab"), sp.prop("collab", "status")); s {
-		case "done", "canceled":
-			return s
-		}
-		return ""
-	}
 	// No cursor of its own: the session copies where the machine is; on a
 	// machine that never read the collab the backlog is `collab show`'s
 	// job, so wait starts from now and names what it skipped. A collab
@@ -716,18 +705,20 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		}
 		return true, down(err)
 	}
-	// req bounds one request by pollTimeout and the wait: a hung app (not
-	// a restart) would otherwise hold it for the 90s client timeout.
+	// left is what the wait has left, at least a second: the attempt
+	// after the last sleep still runs.
+	left := func() time.Duration {
+		if d := time.Until(deadline); d > time.Second {
+			return d
+		}
+		return time.Second
+	}
+	// bound is one request's budget: a hung app (not a restart) would
+	// otherwise hold it for the 90s client timeout.
+	bound := func() time.Duration { return min(pollTimeout, left()) }
 	req := func() *Client {
-		d := pollTimeout
-		if left := time.Until(deadline); left < d {
-			d = left
-		}
-		if d < time.Second {
-			d = time.Second
-		}
 		rc := *c
-		rc.hc = &http.Client{Transport: c.hc.Transport, Timeout: d}
+		rc.hc = &http.Client{Transport: c.hc.Transport, Timeout: bound()}
 		return &rc
 	}
 	// read takes the messages after the cursor and moves the cursor past
@@ -768,9 +759,11 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			cursor, _ = loadCursor(id, sid)
 			cursorRead = true
 		}
+		// The chat frames only wake the read, so they carry ids alone.
 		chat, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/query/subscribe", Query{
 			ObjectId: id, Dataset: "chat_messages", Filter: sinceFilter(cursor), Sort: []string{"_ver.id", "id"},
-		}, pollTimeout)
+			Projection: map[string]any{"id": 1},
+		}, bound())
 		if err != nil {
 			return nil, "", err
 		}
@@ -779,15 +772,23 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			Filter: map[string]any{"id": id, propPath(sp, "collab", "status"): map[string]any{"$in": []string{"done", "canceled"}}},
 			Sort:   []string{"id"},
 			Limit:  1,
-		}, pollTimeout)
+		}, bound())
 		if err != nil {
 			return nil, "", err
 		}
 		defer shut.Close()
-		for _, s := range []*eventStream{chat, shut} {
-			if err := s.awaitSnapshot(pollTimeout); err != nil {
-				return nil, "", err
-			}
+		// A slow snapshot comes with keepalives: only the stall watchdog
+		// and the wait's own deadline bound it.
+		if _, err := chat.awaitSnapshot(left()); err != nil {
+			return nil, "", err
+		}
+		f, err := shut.awaitSnapshot(left())
+		if err != nil {
+			return nil, "", err
+		}
+		closedAs, err := closedIn(f, sp, "")
+		if err != nil {
+			return nil, "", err
 		}
 		if !downSince.IsZero() {
 			// Back up: resume only once it is verified to be my account.
@@ -808,17 +809,20 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			if err != nil || len(out) > 0 {
 				return out, "", err
 			}
-			if s := closed(req()); s != "" {
-				return nil, s, nil
+			if closedAs != "" {
+				return nil, closedAs, nil
 			}
 			select {
 			case _, ok := <-chat.frames:
 				if !ok {
 					return nil, "", chat.err
 				}
-			case _, ok := <-shut.frames:
+			case f, ok := <-shut.frames:
 				if !ok {
 					return nil, "", shut.err
+				}
+				if closedAs, err = closedIn(f, sp, closedAs); err != nil {
+					return nil, "", err
 				}
 			case <-timer.C:
 				return nil, "", nil
@@ -832,6 +836,11 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		}
 		if errors.Is(err, errObjectDeleted) {
 			return nil, "", fmt.Errorf("collab %s was deleted", globalLink(sp.Id, id))
+		}
+		// A stream or request that fails once the deadline passed ends the
+		// wait as a timeout; only an outage already under way is reported.
+		if transient(err) && downSince.IsZero() && !time.Now().Before(deadline) {
+			return nil, "", nil
 		}
 		retry, derr := fail(err)
 		if !retry {
@@ -940,6 +949,58 @@ func msgIdOf(m map[string]any) string {
 // chatSince reads messages after a version cursor, oldest first.
 func chatSince(c *Client, sp *Space, objectId, cursor string, limit int) ([]map[string]any, error) {
 	return c.QueryRecords(sp.Id, objectId, "chat_messages", sinceFilter(cursor), []string{"_ver.id"}, limit)
+}
+
+// closedIn reads a frame of the status stream, whose window holds the
+// collab's row only while it is done or canceled, and returns the status
+// the collab is left in ("" while open).
+func closedIn(f sseFrame, sp *Space, cur string) (string, error) {
+	type rec struct {
+		Doc map[string]any `json:"doc"`
+	}
+	status := func(doc map[string]any) (string, error) {
+		switch s := choiceOf(doc, sp.owner("collab"), sp.prop("collab", "status")); s {
+		case "done", "canceled":
+			return s, nil
+		default:
+			return "", fmt.Errorf("collab status %q in the closed-status stream", s)
+		}
+	}
+	switch f.event {
+	case "snapshot":
+		var snap struct {
+			Records []map[string]any `json:"records"`
+		}
+		if err := json.Unmarshal(f.data, &snap); err != nil {
+			return "", fmt.Errorf("status snapshot: %w", err)
+		}
+		if len(snap.Records) == 0 {
+			return "", nil
+		}
+		return status(snap.Records[0])
+	case "changes":
+		var events []struct {
+			Added   []rec             `json:"added"`
+			Updated []rec             `json:"updated"`
+			Removed []json.RawMessage `json:"removed"`
+		}
+		if err := json.Unmarshal(f.data, &events); err != nil {
+			return "", fmt.Errorf("status changes: %w", err)
+		}
+		for _, e := range events {
+			if len(e.Removed) > 0 {
+				cur = ""
+			}
+			for _, r := range append(e.Added, e.Updated...) {
+				s, err := status(r.Doc)
+				if err != nil {
+					return "", err
+				}
+				cur = s
+			}
+		}
+	}
+	return cur, nil
 }
 
 // sinceFilter matches the messages posted or edited after a version

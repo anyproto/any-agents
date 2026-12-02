@@ -126,7 +126,7 @@ func TestOwnPostsBySession(t *testing.T) {
 func chatServer(t *testing.T, msgs []map[string]any) *Client {
 	return newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/subscribe") {
-			serveStream(w, r, nil)
+			serveStream(w, r, "[]", nil)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/query") {
