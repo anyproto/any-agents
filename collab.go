@@ -29,17 +29,16 @@ var collabOpen = []string{"request", "in_progress"}
 
 // resolveCollab turns <id|link> into the space and the full object id: a
 // link names its space; otherwise --space; otherwise every collab space
-// is tried.
-func resolveCollab(c *Client, st *State, ref, spaceFlag string) (*Space, string, error) {
+// is tried. lazy leaves a short id in a known space as given, for a
+// caller that resolves it itself.
+func resolveCollab(c *Client, st *State, ref, spaceFlag string, lazy bool) (*Space, string, error) {
 	id := parseObjectId(ref)
-	// While the server is away a short id stays as given: a wait resolves
-	// it once the server is back, every other command fails on its own.
 	in := func(sp *Space) (*Space, string, error) {
 		catchUp(st, sp)
-		full, err := fullObjectId(c, sp, id)
-		if transient(err) {
+		if lazy {
 			return sp, id, nil
 		}
+		full, err := fullObjectId(c, sp, id)
 		return sp, full, err
 	}
 	if spaceId := parseSpaceId(ref); spaceId != "" && spaceId != ref {
@@ -125,7 +124,7 @@ func cmdCollab(args []string) {
 		if len(pos) < 1 {
 			fatal(fmt.Errorf("collab show <id>"))
 		}
-		sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String())
+		sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String(), false)
 		if err != nil {
 			fatal(err)
 		}
@@ -146,15 +145,33 @@ func cmdCollab(args []string) {
 		if len(pos) < 1 {
 			fatal(fmt.Errorf("collab %s <id>", args[0]))
 		}
-		sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String())
+		wait := args[0] == "wait"
+		timeout, _ := time.ParseDuration(fs.Lookup("timeout").Value.String())
+		rc := c
+		if wait {
+			// A wait leaves a short id to collabWait, which resolves it
+			// within its own outage handling; finding the space of a bare
+			// id is bounded like the wait's other requests.
+			rc = boundedClient(c, min(pollTimeout, max(timeout, time.Second)))
+		}
+		sp, id, err := resolveCollab(rc, st, pos[0], fs.Lookup("space").Value.String(), wait)
+		if wait && transient(err) {
+			waitServerDown(err)
+		}
 		if err != nil {
 			fatal(err)
 		}
 		if !sp.has("collab") {
 			fatal(fmt.Errorf("collabs are off in %s on this machine — run `any-agents install` (after updating the any server if it predates chat on user types)", sp.Name))
 		}
-		warnHeldElsewhere(id)
-		markEngaged(id)
+		engage := func(full string) {
+			id = full
+			warnHeldElsewhere(id)
+			markEngaged(id)
+		}
+		if !wait {
+			engage(id)
+		}
 		switch args[0] {
 		case "join":
 			if err := collabJoin(c, st, sp, id); err != nil {
@@ -220,12 +237,12 @@ func cmdCollab(args []string) {
 			}
 			fmt.Fprintf(os.Stderr, "any-agents: posted; now wait for the reply with `any-agents collab wait %s --timeout 60m` in the background (a foreground command is cut at the harness's limit; exit 2 = none yet, run it again) until the collab closes; once your part is done, `collab done <link> --met \"<evidence>\"` records your agreement\n", globalLink(sp.Id, id))
 		case "wait":
-			timeout, _ := time.ParseDuration(fs.Lookup("timeout").Value.String())
-			msgs, closedAs, err := collabWait(c, st, sp, id, timeout, fs.Lookup("all").Value.String() == "true")
+			// engage runs once the id is the full one, before the first
+			// read; markRead below keys on it too.
+			msgs, closedAs, err := collabWait(c, st, sp, id, timeout, fs.Lookup("all").Value.String() == "true", engage)
 			var down *serverDownError
 			if errors.As(err, &down) {
-				fmt.Fprintf(os.Stderr, "any-agents: %v; the Any app is not running or not unlocked: do not rerun the wait in a loop, tell the user and rerun only once they say it is back\n", down)
-				os.Exit(2)
+				waitServerDown(down)
 			}
 			if err != nil {
 				fatal(err)
@@ -679,6 +696,20 @@ func (e *serverDownError) Error() string {
 	return "server unavailable: " + e.last.Error()
 }
 
+// waitServerDown ends a wait whose server stayed away: exit 2, and the
+// agent is told not to loop on it.
+func waitServerDown(err error) {
+	fmt.Fprintf(os.Stderr, "any-agents: %v; the Any app is not running or not unlocked: do not rerun the wait in a loop, tell the user and rerun only once they say it is back\n", err)
+	os.Exit(2)
+}
+
+// boundedClient is c with every request cut at d.
+func boundedClient(c *Client, d time.Duration) *Client {
+	bc := *c
+	bc.hc = &http.Client{Transport: c.hc.Transport, Timeout: d}
+	return &bc
+}
+
 // rediscoverAddr finds where my own account's server now listens, "" to
 // keep the current address: an environment or pinned address is
 // authoritative, and a server of another account is never taken.
@@ -702,7 +733,9 @@ func rediscoverAddr(st *State) string {
 // count as others), the collab's close, or the timeout. It holds two
 // event streams, the chat after the cursor and the collab once closed,
 // and reads only when one of them changes.
-func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duration, all bool) ([]map[string]any, string, error) {
+//
+// ready, when set, gets the full id once, before the first read.
+func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duration, all bool, ready func(id string)) ([]map[string]any, string, error) {
 	deadline := time.Now().Add(timeout)
 	sid := currentSessionId()
 	// No cursor of its own: the session copies where the machine is; on a
@@ -769,11 +802,7 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 	// bound is one request's budget: a hung app (not a restart) would
 	// otherwise hold it for the 90s client timeout.
 	bound := func() time.Duration { return min(pollTimeout, left()) }
-	req := func() *Client {
-		rc := *c
-		rc.hc = &http.Client{Transport: c.hc.Transport, Timeout: bound()}
-		return &rc
-	}
+	req := func() *Client { return boundedClient(c, bound()) }
 	// read takes the messages after the cursor and moves the cursor past
 	// them, until one to report turns up or the chat is read out.
 	read := func() ([]map[string]any, error) {
@@ -813,6 +842,10 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			}
 			id = full
 		}
+		if ready != nil {
+			ready(id)
+			ready = nil
+		}
 		if !cursorChecked {
 			_, haveCursor = readCursor(cursorPath(id, sid))
 			cursorChecked = true
@@ -838,6 +871,9 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 				ObjectId: id, Dataset: "chat_messages", Filter: sinceFilter(cursor), Sort: []string{"_ver.id", "id"},
 				Projection: map[string]any{"id": 1},
 			}, bound())
+			if isCode(err, "object.not_found") {
+				return nil, errObjectDeleted
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1075,7 +1111,8 @@ func closedIn(f sseFrame, sp *Space, cur string) (string, error) {
 			Records []map[string]any `json:"records"`
 		}
 		if err := json.Unmarshal(f.data, &snap); err != nil {
-			return "", &streamEndError{"bad status snapshot: " + err.Error()}
+			// A reopen would read the same snapshot again.
+			return "", fmt.Errorf("status snapshot: %w", err)
 		}
 		if len(snap.Records) == 0 {
 			return "", nil

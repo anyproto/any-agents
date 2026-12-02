@@ -68,7 +68,7 @@ func TestWaitOutlastsOutageThenReportsServerDown(t *testing.T) {
 	maxOutage = 3 * time.Second
 	defer func() { maxOutage = old }()
 	start := time.Now()
-	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", time.Hour, false)
+	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", time.Hour, false, nil)
 	var down *serverDownError
 	if !errors.As(err, &down) {
 		t.Fatalf("want serverDownError, got %v", err)
@@ -84,7 +84,7 @@ func TestWaitFailsFastOnPermanentError(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"no"}}`))
 	})
 	start := time.Now()
-	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", time.Minute, false)
+	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", time.Minute, false, nil)
 	var down *serverDownError
 	if err == nil || errors.As(err, &down) || time.Since(start) > 3*time.Second {
 		t.Fatalf("want a prompt permanent error, got %v after %v", err, time.Since(start))
@@ -104,7 +104,7 @@ func TestRefusedConnectionIsRetried(t *testing.T) {
 	maxOutage = 3 * time.Second
 	defer func() { maxOutage = old }()
 	start := time.Now()
-	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", time.Hour, false)
+	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", time.Hour, false, nil)
 	var down *serverDownError
 	if !errors.As(err, &down) || time.Since(start) < 2*time.Second {
 		t.Fatalf("want serverDownError after ~3s, got %v after %v", err, time.Since(start))
@@ -130,7 +130,7 @@ func TestWaitLastAttemptRuns(t *testing.T) {
 	old := maxOutage
 	maxOutage = 3 * time.Second
 	defer func() { maxOutage = old }()
-	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", 3200*time.Millisecond, false)
+	_, _, err := collabWait(c, &State{}, &Space{Id: "sp"}, "obj", 3200*time.Millisecond, false, nil)
 	var down *serverDownError
 	if errors.As(err, &down) {
 		t.Fatalf("server was back before the budget ended, got %v", err)
@@ -147,7 +147,7 @@ func TestWaitNoCursorWhileDown(t *testing.T) {
 	old := maxOutage
 	maxOutage = time.Second
 	defer func() { maxOutage = old }()
-	_, _, _ = collabWait(c, &State{}, &Space{Id: "sp"}, "obj-nocursor", time.Hour, false)
+	_, _, _ = collabWait(c, &State{}, &Space{Id: "sp"}, "obj-nocursor", time.Hour, false, nil)
 	if _, ok := loadCursor("obj-nocursor", currentSessionId()); ok {
 		t.Fatal("a cursor was saved while the server was down")
 	}

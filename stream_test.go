@@ -122,7 +122,7 @@ func TestWaitWakesOnChatChange(t *testing.T) {
 	}()
 	kick(cs.chatKick, 2600*time.Millisecond, chatChange)
 	start := time.Now()
-	out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false)
+	out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false, nil)
 	if err != nil || closed != "" || len(out) != 1 || out[0]["text"] != "reply" {
 		t.Fatalf("wait = %v, %q, %v; want the reply", out, closed, err)
 	}
@@ -157,7 +157,7 @@ func TestWaitWakesOnClose(t *testing.T) {
 				want = "done"
 				kick(cs.statusKick, 300*time.Millisecond, tc.change)
 			}
-			out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false)
+			out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false, nil)
 			if err != nil || closed != want || len(out) != 0 {
 				t.Fatalf("wait = %v, %q, %v; want closed %s", out, closed, err, want)
 			}
@@ -182,7 +182,8 @@ func TestClosedIn(t *testing.T) {
 		{"reopens", changes(`[{"versionId":"v","removed":[{"id":"obj","reason":"filtered-out"}]}]`), "done", "", false},
 		{"reopens then closes", changes(`[{"versionId":"a","removed":[{"id":"obj","reason":"filtered-out"}]},{"versionId":"b","added":[{"id":"obj","doc":` + closedRow("canceled") + `}]}]`), "done", "canceled", false},
 		{"unreadable status reads as open", snap(`[{"id":"obj"}]`), "", "", false},
-		{"malformed frame reopens", changes(`{`), "done", "", true},
+		{"malformed changes", changes(`{`), "done", "", true},
+		{"malformed snapshot", sseFrame{"snapshot", []byte(`{"records":{}}`)}, "", "", true},
 	} {
 		got, err := closedIn(tc.f, waitSpace, tc.cur)
 		if got != tc.want || (err != nil) != tc.err {
@@ -205,12 +206,12 @@ func TestWaitHungOpenKeepsTimeout(t *testing.T) {
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
 	start := time.Now()
-	_, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false)
+	_, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false, nil)
 	var down *serverDownError
 	if err != nil && !errors.As(err, &down) {
 		t.Fatalf("wait = %v; want a timeout or the app reported down", err)
 	}
-	// The old bound, a full pollTimeout per open, took 15s and more.
+	// A hung open is bounded by what the wait has left.
 	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("a 2s wait took %v", d)
 	}
@@ -231,7 +232,7 @@ func TestWaitFailureAtDeadlineIsTimeout(t *testing.T) {
 	})
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
-	if out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Second, false); err != nil || closed != "" || len(out) != 0 {
+	if out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Second, false, nil); err != nil || closed != "" || len(out) != 0 {
 		t.Fatalf("wait = %v, %q, %v; want a plain timeout", out, closed, err)
 	}
 }
@@ -263,7 +264,7 @@ func TestWaitSlowSnapshot(t *testing.T) {
 	})
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
-	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", 2*time.Second, false); err != nil {
+	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", 2*time.Second, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := opens.Load(); n != 1 {
@@ -285,7 +286,7 @@ func TestWaitEndsOnDeletedCollab(t *testing.T) {
 	})
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
-	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false)
+	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "was deleted") {
 		t.Fatalf("want a deleted-collab error, got %v", err)
 	}
@@ -305,8 +306,7 @@ func TestStreamEnds(t *testing.T) {
 		{"open_failed 5xx", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":503,\"code\":\"server.unavailable\"}\n\n", transient},
 		{"open_failed 4xx", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":400,\"code\":\"request.invalid_field\"}\n\n",
 			func(err error) bool { return isCode(err, "request.invalid_field") && !transient(err) }},
-		{"open_failed 500", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":500,\"code\":\"internal\"}\n\n",
-			func(err error) bool { return isCode(err, "internal") && !transient(err) }},
+		{"open_failed 500", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":500,\"code\":\"internal\"}\n\n", transient},
 		{"object_deleted", "event: closed\ndata: {\"reason\":\"object_deleted\"}\n\n",
 			func(err error) bool { return errors.Is(err, errObjectDeleted) }},
 		{"cut", "", transient},
@@ -361,11 +361,11 @@ func TestResolveCollabFullId(t *testing.T) {
 		if !strings.HasPrefix(ref, "any://") {
 			flag = "Team"
 		}
-		if _, id, err := resolveCollab(c, st, ref, flag); err != nil || id != full {
+		if _, id, err := resolveCollab(c, st, ref, flag, false); err != nil || id != full {
 			t.Errorf("%s: = %q, %v; want the full id", ref, id, err)
 		}
 	}
-	if _, id, err := resolveCollab(c, st, "ab3xqd", ""); err != nil || id != full {
+	if _, id, err := resolveCollab(c, st, "ab3xqd", "", false); err != nil || id != full {
 		t.Errorf("searched: = %q, %v; want the full id", id, err)
 	}
 }
@@ -392,7 +392,7 @@ func TestWaitBacksOffStreamEnds(t *testing.T) {
 	})
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
-	if _, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false); err != nil {
+	if _, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	// 50ms doubling: opens at about 0, 0.05, 0.15, 0.35, 0.75 and 1.55s;
@@ -416,7 +416,7 @@ func TestWaitDrainStopsWhenCursorStalls(t *testing.T) {
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
 	start := time.Now()
-	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Second, false); err != nil {
+	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Second, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := cs.reads.Load(); n != 1 {
@@ -460,9 +460,13 @@ func TestWaitResolvesShortIdAfterRestart(t *testing.T) {
 	old := retryBase
 	retryBase = 200 * time.Millisecond
 	defer func() { retryBase = old }()
-	_, closed, err := collabWait(c, &State{}, waitSpace, "ab3xqd", 10*time.Second, false)
+	var engaged []string
+	_, closed, err := collabWait(c, &State{}, waitSpace, "ab3xqd", 10*time.Second, false, func(id string) { engaged = append(engaged, id) })
 	if err != nil || closed != "done" {
 		t.Fatalf("wait = %q, %v; want the close seen through the full id", closed, err)
+	}
+	if len(engaged) != 1 || engaged[0] != full {
+		t.Fatalf("ready got %q; want the full id once", engaged)
 	}
 	if got, _ := chatObject.Load().(string); got != full {
 		t.Fatalf("chat stream opened on %q, want the full id", got)
@@ -511,7 +515,7 @@ func TestWaitChatStreamFollowsCursor(t *testing.T) {
 		case <-time.After(10 * time.Second):
 		}
 	}()
-	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", 1500*time.Millisecond, false); err != nil {
+	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", 1500*time.Millisecond, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -546,7 +550,7 @@ func TestWaitDeletedOnRead(t *testing.T) {
 		case <-time.After(10 * time.Second):
 		}
 	}()
-	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false)
+	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "was deleted") {
 		t.Fatalf("want a deleted-collab error, got %v", err)
 	}
@@ -559,12 +563,15 @@ func TestResolveCollabServerAway(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"code":"server.unavailable","message":"x"}}`))
 	})
 	st := &State{Spaces: map[string]*Space{"sp": {Id: "sp", Name: "Team", Kind: kindCollab, SetupVersion: setupVersion}}}
-	if _, _, err := resolveCollab(c, st, "ab3xqd", ""); !transient(err) {
+	if _, _, err := resolveCollab(c, st, "ab3xqd", "", false); !transient(err) {
 		t.Fatalf("search = %v; want the server's own error", err)
 	}
-	// With the space known, the short id stays as given for the wait.
-	if _, id, err := resolveCollab(c, st, "ab3xqd", "Team"); err != nil || id != "ab3xqd" {
-		t.Fatalf("--space = %q, %v; want the short id kept", id, err)
+	if _, _, err := resolveCollab(c, st, "ab3xqd", "Team", false); !transient(err) {
+		t.Fatalf("--space = %v; want the server's own error", err)
+	}
+	// Lazy (a wait), a short id in a known space stays as given.
+	if _, id, err := resolveCollab(c, st, "any://o/sp/ab3xqd", "", true); err != nil || id != "ab3xqd" {
+		t.Fatalf("lazy = %q, %v; want the short id kept", id, err)
 	}
 }
 
@@ -628,6 +635,19 @@ func TestSubscribeStalledErrorBody(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("open took %v", d)
+	}
+}
+
+// A subscribe refused with a 5xx is reopened; a 4xx is the request's fault.
+func TestSubscribeOpenStatus(t *testing.T) {
+	for status, want := range map[int]bool{500: true, 503: true, 400: false, 404: false} {
+		c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":{"code":"x","message":"y"}}`))
+		})
+		if _, err := c.Subscribe("/v1/spaces/sp/query/subscribe", Query{}, time.Second); transient(err) != want {
+			t.Errorf("%d: %v, transient %v; want %v", status, err, transient(err), want)
+		}
 	}
 }
 

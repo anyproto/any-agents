@@ -98,7 +98,7 @@ func (c *Client) Subscribe(path string, q Query, openTimeout time.Duration) (*ev
 		open.Stop()
 		resp.Body.Close()
 		cancel()
-		return nil, decodeError(resp.StatusCode, data)
+		return nil, openError(decodeError(resp.StatusCode, data).(*apiError))
 	}
 	if !open.Stop() {
 		// The timer fired as the headers came: the stream is cancelled.
@@ -188,9 +188,17 @@ func closedError(data []byte) error {
 	case "object_deleted":
 		return errObjectDeleted
 	case "open_failed":
-		// The envelope a refused open would have answered: transient
-		// decides on it as on any reply.
-		return &apiError{Status: c.Status, Code: c.Code, Message: c.Message}
+		return openError(&apiError{Status: c.Status, Code: c.Code, Message: c.Message})
 	}
 	return &streamEndError{c.Reason}
+}
+
+// openError is how a failed open ends, refused at once or after the
+// stream committed alike: any's events contract retries a 5xx and
+// refuses on a 4xx (401 auth.required still counts as transient).
+func openError(e *apiError) error {
+	if e.Status >= 500 {
+		return &streamEndError{"open failed: " + e.Error()}
+	}
+	return e
 }
