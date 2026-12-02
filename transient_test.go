@@ -42,6 +42,8 @@ func newTestClient(t *testing.T, h http.HandlerFunc) *Client {
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	t.Setenv("ANY_AGENTS_HOME", t.TempDir())
+	// Address discovery finds no real server.
+	t.Setenv("ANY_DATA_DIR", t.TempDir())
 	return &Client{base: srv.URL, hc: srv.Client()}
 }
 

@@ -6,14 +6,16 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// sse writes raw frames and flushes them.
+// sse writes raw frames of an event stream and flushes them.
 func sse(w http.ResponseWriter, frames ...string) {
+	w.Header().Set("Content-Type", "text/event-stream")
 	for _, f := range frames {
 		_, _ = io.WriteString(w, f)
 	}
@@ -27,7 +29,6 @@ const openFrames = "event: ready\ndata: {}\n\nevent: snapshot\ndata: {\"records\
 // until the client goes away.
 func serveStream(w http.ResponseWriter, r *http.Request, records string, kick <-chan string) {
 	_, _ = io.Copy(io.Discard, r.Body)
-	w.Header().Set("Content-Type", "text/event-stream")
 	sse(w, "event: ready\ndata: {}\n\n", "event: snapshot\ndata: {\"records\":"+records+"}\n\n")
 	for {
 		select {
@@ -37,6 +38,18 @@ func serveStream(w http.ResponseWriter, r *http.Request, records string, kick <-
 			return
 		}
 	}
+}
+
+// kick sends a changes payload after d, giving up once the test is long
+// over.
+func kick(ch chan<- string, d time.Duration, payload string) {
+	go func() {
+		time.Sleep(d)
+		select {
+		case ch <- payload:
+		case <-time.After(10 * time.Second):
+		}
+	}()
 }
 
 const chatChange = `[{"versionId":"v","added":[{"id":"x","doc":{"id":"x"}}]}]`
@@ -100,14 +113,13 @@ func TestWaitWakesOnChatChange(t *testing.T) {
 	c := cs.client(t)
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
+	idleReads := make(chan int32, 1)
 	go func() {
 		time.Sleep(2500 * time.Millisecond)
-		if n := cs.reads.Load(); n != 1 {
-			t.Errorf("an idle wait read the chat %d times in 2.5s, want 1", n)
-		}
+		idleReads <- cs.reads.Load()
 		posted.Store(true)
-		cs.chatKick <- chatChange
 	}()
+	kick(cs.chatKick, 2600*time.Millisecond, chatChange)
 	start := time.Now()
 	out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false)
 	if err != nil || closed != "" || len(out) != 1 || out[0]["text"] != "reply" {
@@ -115,6 +127,9 @@ func TestWaitWakesOnChatChange(t *testing.T) {
 	}
 	if d := time.Since(start); d > 4*time.Second {
 		t.Fatalf("woke after %v", d)
+	}
+	if n := <-idleReads; n != 1 {
+		t.Fatalf("an idle wait read the chat %d times in 2.5s, want 1", n)
 	}
 }
 
@@ -139,10 +154,7 @@ func TestWaitWakesOnClose(t *testing.T) {
 			want := tc.at
 			if tc.change != "" {
 				want = "done"
-				go func() {
-					time.Sleep(300 * time.Millisecond)
-					cs.statusKick <- tc.change
-				}()
+				kick(cs.statusKick, 300*time.Millisecond, tc.change)
 			}
 			out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false)
 			if err != nil || closed != want || len(out) != 0 {
@@ -168,7 +180,8 @@ func TestClosedIn(t *testing.T) {
 		{"other field while closed", changes(`[{"versionId":"v","updated":[{"id":"obj","doc":` + closedRow("done") + `}]}]`), "done", "done", false},
 		{"reopens", changes(`[{"versionId":"v","removed":[{"id":"obj","reason":"filtered-out"}]}]`), "done", "", false},
 		{"reopens then closes", changes(`[{"versionId":"a","removed":[{"id":"obj","reason":"filtered-out"}]},{"versionId":"b","added":[{"id":"obj","doc":` + closedRow("canceled") + `}]}]`), "done", "canceled", false},
-		{"unreadable status", snap(`[{"id":"obj"}]`), "", "", true},
+		{"unreadable status reads as open", snap(`[{"id":"obj"}]`), "", "", false},
+		{"malformed frame reopens", changes(`{`), "done", "", true},
 	} {
 		got, err := closedIn(tc.f, waitSpace, tc.cur)
 		if got != tc.want || (err != nil) != tc.err {
@@ -191,7 +204,7 @@ func TestWaitHungOpenKeepsTimeout(t *testing.T) {
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
 	start := time.Now()
-	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", 2*time.Second, false)
+	_, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false)
 	var down *serverDownError
 	if err != nil && !errors.As(err, &down) {
 		t.Fatalf("wait = %v; want a timeout or the app reported down", err)
@@ -290,6 +303,7 @@ func TestStreamEnds(t *testing.T) {
 		{"open_failed 5xx", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":503,\"code\":\"server.unavailable\"}\n\n", transient},
 		{"open_failed 4xx", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":400,\"code\":\"request.invalid_field\"}\n\n",
 			func(err error) bool { return isCode(err, "request.invalid_field") && !transient(err) }},
+		{"open_failed 500", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":500,\"code\":\"internal\"}\n\n", transient},
 		{"object_deleted", "event: closed\ndata: {\"reason\":\"object_deleted\"}\n\n",
 			func(err error) bool { return errors.Is(err, errObjectDeleted) }},
 		{"cut", "", transient},
@@ -325,6 +339,114 @@ func TestStreamEnds(t *testing.T) {
 				t.Errorf("end = %v", s.err)
 			}
 		})
+	}
+}
+
+// A short id resolves to the full one: filters and cursor files match
+// full ids only.
+func TestResolveCollabFullId(t *testing.T) {
+	const full = "bafyreiab3xqdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+	if len(full) != fullIdLen {
+		t.Fatalf("fixture id has %d characters", len(full))
+	}
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"record": map[string]any{"id": full}})
+	})
+	st := &State{Spaces: map[string]*Space{"sp": {Id: "sp", Name: "Team", Kind: kindCollab, SetupVersion: setupVersion}}}
+	for _, ref := range []string{"any://o/sp/ab3xqd", "ab3xqd", full} {
+		flag := ""
+		if !strings.HasPrefix(ref, "any://") {
+			flag = "Team"
+		}
+		if _, id, err := resolveCollab(c, st, ref, flag); err != nil || id != full {
+			t.Errorf("%s: = %q, %v; want the full id", ref, id, err)
+		}
+	}
+	if _, id, err := resolveCollab(c, st, "ab3xqd", ""); err != nil || id != full {
+		t.Errorf("searched: = %q, %v; want the full id", id, err)
+	}
+}
+
+// A stream the server ends right after its snapshot is reopened ever
+// more slowly.
+func TestWaitBacksOffStreamEnds(t *testing.T) {
+	old := retryBase
+	retryBase = 100 * time.Millisecond
+	defer func() { retryBase = old }()
+	var opens atomic.Int32
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch p := r.URL.Path; {
+		case strings.HasSuffix(p, "/objects/query/subscribe"):
+			serveStream(w, r, "[]", nil)
+		case strings.HasSuffix(p, "/query/subscribe"):
+			opens.Add(1)
+			sse(w, openFrames, "event: closed\ndata: {\"reason\":\"sdk_closed\"}\n\n")
+		case strings.HasSuffix(p, "/query"):
+			_, _ = w.Write([]byte(`{"records":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	inSession(t, "s1")
+	saveCursor("obj", "s1", "")
+	if _, _, err := collabWait(c, &State{}, waitSpace, "obj", 1600*time.Millisecond, false); err != nil {
+		t.Fatal(err)
+	}
+	// 100ms doubling: opens at about 0, 0.1, 0.3, 0.7 and 1.5s.
+	if n := opens.Load(); n > 6 {
+		t.Fatalf("chat stream opened %d times in 1.6s, want the backoff to grow", n)
+	}
+}
+
+// A page of the session's own messages that does not move the cursor is
+// read once, not again and again.
+func TestWaitDrainStopsWhenCursorStalls(t *testing.T) {
+	var page []map[string]any
+	cs := &collabServer{msgs: func() []map[string]any { return page }, status: func() string { return "in_progress" }}
+	c := cs.client(t) // first: it moves the state home to a temp dir
+	for i := range 50 {
+		id := "m" + strconv.Itoa(i)
+		recordPosted("obj", "s1", id)
+		page = append(page, map[string]any{"id": id, "text": "mine", "creator": "me"})
+	}
+	inSession(t, "s1")
+	saveCursor("obj", "s1", "")
+	start := time.Now()
+	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Second, false); err != nil {
+		t.Fatal(err)
+	}
+	if n := cs.reads.Load(); n != 1 {
+		t.Fatalf("read the chat %d times, want 1", n)
+	}
+	if d := time.Since(start); d < 900*time.Millisecond {
+		t.Fatalf("returned after %v: the own messages woke the wait", d)
+	}
+}
+
+// A reply that is no event stream is an error of its own, not an outage.
+func TestSubscribeNotAStream(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	})
+	if _, err := c.Subscribe("/v1/spaces/sp/query/subscribe", Query{}, time.Second); err == nil || transient(err) {
+		t.Fatalf("open = %v; want a permanent error", err)
+	}
+}
+
+// An error reply whose body stalls is bounded by the open timeout.
+func TestSubscribeStalledErrorBody(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(503)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	start := time.Now()
+	if _, err := c.Subscribe("/v1/spaces/sp/query/subscribe", Query{}, 300*time.Millisecond); !transient(err) {
+		t.Fatalf("open = %v; want a transient error", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("open took %v", d)
 	}
 }
 

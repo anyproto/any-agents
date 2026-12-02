@@ -27,14 +27,16 @@ import (
 
 var collabOpen = []string{"request", "in_progress"}
 
-// resolveCollab turns <id|link> into the space and object id: a link
-// names its space; otherwise --space; otherwise every collab space is tried.
+// resolveCollab turns <id|link> into the space and the full object id: a
+// link names its space; otherwise --space; otherwise every collab space
+// is tried.
 func resolveCollab(c *Client, st *State, ref, spaceFlag string) (*Space, string, error) {
 	id := parseObjectId(ref)
 	if spaceId := parseSpaceId(ref); spaceId != "" && spaceId != ref {
 		if sp := st.space(spaceId); sp != nil {
 			catchUp(st, sp)
-			return sp, id, nil
+			full, err := fullObjectId(c, sp, id)
+			return sp, full, err
 		}
 		return nil, "", fmt.Errorf("space %s of %s is not set up here", spaceId, ref)
 	}
@@ -44,16 +46,40 @@ func resolveCollab(c *Client, st *State, ref, spaceFlag string) (*Space, string,
 			return nil, "", err
 		}
 		catchUp(st, sp)
-		return sp, id, nil
+		full, err := fullObjectId(c, sp, id)
+		return sp, full, err
 	}
 	for _, sp := range st.collabs() {
-		if _, err := c.GetObject(sp.Id, id); err == nil {
+		if row, err := c.GetObject(sp.Id, id); err == nil {
 			catchUp(st, sp)
+			if full, _ := row["id"].(string); full != "" {
+				id = full
+			}
 			return sp, id, nil
 		}
 	}
 	return nil, "", fmt.Errorf("collab %s not found in any collab space (pass its link or --space)", ref)
 }
+
+// fullObjectId turns a short id into the full one: routes resolve short
+// ids, filters and the cursor files do not.
+func fullObjectId(c *Client, sp *Space, id string) (string, error) {
+	if len(id) == fullIdLen {
+		return id, nil
+	}
+	row, err := c.GetObject(sp.Id, id)
+	if err != nil {
+		return "", err
+	}
+	if full, _ := row["id"].(string); full != "" {
+		return full, nil
+	}
+	return id, nil
+}
+
+// fullIdLen is the length of a full object id (any's docs/03-api.md §
+// Object ids).
+const fullIdLen = 59
 
 func collabSpace(st *State, flag string) *Space {
 	sp := spaceOf(st, flag)
@@ -615,6 +641,13 @@ func memberNames(members map[string]string, links []string) []string {
 // retries through.
 var maxOutage = 30 * time.Second
 
+// retryBase is the first backoff step of a wait.
+var retryBase = 2 * time.Second
+
+// streamHealthy is how long the streams stay up before a stream end
+// starts the backoff afresh.
+var streamHealthy = time.Minute
+
 // pollTimeout bounds one request of a wait.
 var pollTimeout = 15 * time.Second
 
@@ -662,13 +695,13 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 	cursorRead := false
 	// A restarting server (network error, 502-504, 401 auth.required, a
 	// stream it ends) is waited out silently: exiting would wake the agent
-	// for nothing. Backoff 2s doubling to 30s with jitter, reset on
-	// success. The outage is given maxOutage in all (and never past the
+	// for nothing. Backoff 2s doubling to 30s with jitter, reset once the
+	// streams prove healthy. The outage is given maxOutage in all (and never past the
 	// deadline): a restart is over by then, a longer one means the app is
 	// closed and the agent should know. The attempt after the last sleep
 	// still runs; only its failure gives up.
 	var downSince time.Time
-	delay := 2 * time.Second
+	delay := retryBase
 	down := func(err error) error {
 		if downSince.IsZero() {
 			downSince = time.Now()
@@ -725,6 +758,7 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 	// them, until one to report turns up or the chat is read out.
 	read := func() ([]map[string]any, error) {
 		for {
+			prev := cursor
 			msgs, err := chatSince(req(), sp, id, cursor, 50)
 			if err != nil {
 				return nil, err
@@ -739,7 +773,9 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 					saveCursor(id, sid, cursor)
 				}
 			}
-			if len(out) > 0 || len(msgs) < 50 {
+			// A cursor that did not move would fetch the same page again;
+			// the next change wakes the read instead.
+			if len(out) > 0 || len(msgs) < 50 || cursor <= prev {
 				return out, nil
 			}
 		}
@@ -800,7 +836,16 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 				return nil, "", fmt.Errorf("the server now runs another account (%s, expected %s); not resuming", shortId(acc.Id), shortId(st.Identity))
 			}
 			downSince = time.Time{}
-			delay = 2 * time.Second
+		}
+		// The backoff resets only once the streams prove healthy: a server
+		// that ends every stream right after its snapshot is reopened ever
+		// more slowly, not every 2s.
+		live := time.Now()
+		ended := func(err error) error {
+			if time.Since(live) >= streamHealthy {
+				delay = retryBase
+			}
+			return err
 		}
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
@@ -815,12 +860,14 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			select {
 			case _, ok := <-chat.frames:
 				if !ok {
-					return nil, "", chat.err
+					return nil, "", ended(chat.err)
 				}
+				delay = retryBase
 			case f, ok := <-shut.frames:
 				if !ok {
-					return nil, "", shut.err
+					return nil, "", ended(shut.err)
 				}
+				delay = retryBase
 				if closedAs, err = closedIn(f, sp, closedAs); err != nil {
 					return nil, "", err
 				}
@@ -958,13 +1005,13 @@ func closedIn(f sseFrame, sp *Space, cur string) (string, error) {
 	type rec struct {
 		Doc map[string]any `json:"doc"`
 	}
-	status := func(doc map[string]any) (string, error) {
+	// A status it cannot read counts as open, as a read of the object does.
+	status := func(doc map[string]any) string {
 		switch s := choiceOf(doc, sp.owner("collab"), sp.prop("collab", "status")); s {
 		case "done", "canceled":
-			return s, nil
-		default:
-			return "", fmt.Errorf("collab status %q in the closed-status stream", s)
+			return s
 		}
+		return ""
 	}
 	switch f.event {
 	case "snapshot":
@@ -972,12 +1019,12 @@ func closedIn(f sseFrame, sp *Space, cur string) (string, error) {
 			Records []map[string]any `json:"records"`
 		}
 		if err := json.Unmarshal(f.data, &snap); err != nil {
-			return "", fmt.Errorf("status snapshot: %w", err)
+			return "", &streamEndError{"bad status snapshot: " + err.Error()}
 		}
 		if len(snap.Records) == 0 {
 			return "", nil
 		}
-		return status(snap.Records[0])
+		return status(snap.Records[0]), nil
 	case "changes":
 		var events []struct {
 			Added   []rec             `json:"added"`
@@ -985,18 +1032,14 @@ func closedIn(f sseFrame, sp *Space, cur string) (string, error) {
 			Removed []json.RawMessage `json:"removed"`
 		}
 		if err := json.Unmarshal(f.data, &events); err != nil {
-			return "", fmt.Errorf("status changes: %w", err)
+			return "", &streamEndError{"bad status changes: " + err.Error()}
 		}
 		for _, e := range events {
 			if len(e.Removed) > 0 {
 				cur = ""
 			}
 			for _, r := range append(e.Added, e.Updated...) {
-				s, err := status(r.Doc)
-				if err != nil {
-					return "", err
-				}
-				cur = s
+				cur = status(r.Doc)
 			}
 		}
 	}

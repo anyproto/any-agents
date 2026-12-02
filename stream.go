@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -83,19 +84,32 @@ func (c *Client) Subscribe(path string, q Query, openTimeout time.Duration) (*ev
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
+	// The open timer covers the headers and an error body; the client's
+	// own timeout would cut the stream.
 	open := time.AfterFunc(openTimeout, cancel)
-	// The client's own timeout would cut the stream.
 	resp, err := (&http.Client{Transport: c.hc.Transport}).Do(req)
-	open.Stop()
 	if err != nil {
+		open.Stop()
 		cancel()
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(resp.Body)
+		open.Stop()
 		resp.Body.Close()
 		cancel()
 		return nil, decodeError(resp.StatusCode, data)
+	}
+	if !open.Stop() {
+		// The timer fired as the headers came: the stream is cancelled.
+		resp.Body.Close()
+		cancel()
+		return nil, &streamEndError{"open timed out"}
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		resp.Body.Close()
+		cancel()
+		return nil, fmt.Errorf("%s answered %q, not an event stream", path, ct)
 	}
 	s := &eventStream{frames: make(chan sseFrame), cancel: cancel}
 	go s.read(ctx, resp.Body)
@@ -174,6 +188,10 @@ func closedError(data []byte) error {
 	case "object_deleted":
 		return errObjectDeleted
 	case "open_failed":
+		// As the contract asks: a 4xx refuses the request, a 5xx is retried.
+		if c.Status >= 500 {
+			return &streamEndError{"open failed: " + c.Code + " " + c.Message}
+		}
 		return &apiError{Status: c.Status, Code: c.Code, Message: c.Message}
 	}
 	return &streamEndError{c.Reason}
