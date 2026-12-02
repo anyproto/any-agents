@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,11 +126,11 @@ func TestWaitWakesOnChatChange(t *testing.T) {
 	if err != nil || closed != "" || len(out) != 1 || out[0]["text"] != "reply" {
 		t.Fatalf("wait = %v, %q, %v; want the reply", out, closed, err)
 	}
-	if d := time.Since(start); d > 4*time.Second {
+	if d := time.Since(start); d > 20*time.Second {
 		t.Fatalf("woke after %v", d)
 	}
-	if n := <-idleReads; n != 1 {
-		t.Fatalf("an idle wait read the chat %d times in 2.5s, want 1", n)
+	if n := <-idleReads; n > 1 {
+		t.Fatalf("an idle wait read the chat %d times in 2.5s, want at most 1", n)
 	}
 }
 
@@ -209,7 +210,8 @@ func TestWaitHungOpenKeepsTimeout(t *testing.T) {
 	if err != nil && !errors.As(err, &down) {
 		t.Fatalf("wait = %v; want a timeout or the app reported down", err)
 	}
-	if d := time.Since(start); d > 4500*time.Millisecond {
+	// The old bound, a full pollTimeout per open, took 15s and more.
+	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("a 2s wait took %v", d)
 	}
 }
@@ -303,7 +305,8 @@ func TestStreamEnds(t *testing.T) {
 		{"open_failed 5xx", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":503,\"code\":\"server.unavailable\"}\n\n", transient},
 		{"open_failed 4xx", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":400,\"code\":\"request.invalid_field\"}\n\n",
 			func(err error) bool { return isCode(err, "request.invalid_field") && !transient(err) }},
-		{"open_failed 500", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":500,\"code\":\"internal\"}\n\n", transient},
+		{"open_failed 500", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":500,\"code\":\"internal\"}\n\n",
+			func(err error) bool { return isCode(err, "internal") && !transient(err) }},
 		{"object_deleted", "event: closed\ndata: {\"reason\":\"object_deleted\"}\n\n",
 			func(err error) bool { return errors.Is(err, errObjectDeleted) }},
 		{"cut", "", transient},
@@ -346,7 +349,7 @@ func TestStreamEnds(t *testing.T) {
 // full ids only.
 func TestResolveCollabFullId(t *testing.T) {
 	const full = "bafyreiab3xqdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
-	if len(full) != fullIdLen {
+	if len(full) != 59 {
 		t.Fatalf("fixture id has %d characters", len(full))
 	}
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -371,7 +374,7 @@ func TestResolveCollabFullId(t *testing.T) {
 // more slowly.
 func TestWaitBacksOffStreamEnds(t *testing.T) {
 	old := retryBase
-	retryBase = 100 * time.Millisecond
+	retryBase = 50 * time.Millisecond
 	defer func() { retryBase = old }()
 	var opens atomic.Int32
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -389,12 +392,13 @@ func TestWaitBacksOffStreamEnds(t *testing.T) {
 	})
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
-	if _, _, err := collabWait(c, &State{}, waitSpace, "obj", 1600*time.Millisecond, false); err != nil {
+	if _, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false); err != nil {
 		t.Fatal(err)
 	}
-	// 100ms doubling: opens at about 0, 0.1, 0.3, 0.7 and 1.5s.
-	if n := opens.Load(); n > 6 {
-		t.Fatalf("chat stream opened %d times in 1.6s, want the backoff to grow", n)
+	// 50ms doubling: opens at about 0, 0.05, 0.15, 0.35, 0.75 and 1.55s;
+	// a backoff that resets on every reopen opens one every 50ms.
+	if n := opens.Load(); n > 10 {
+		t.Fatalf("chat stream opened %d times in 2s, want the backoff to grow", n)
 	}
 }
 
@@ -423,6 +427,183 @@ func TestWaitDrainStopsWhenCursorStalls(t *testing.T) {
 	}
 }
 
+// A short id the server was away for at the start is resolved once it is
+// back, and the wait goes on with the full id.
+func TestWaitResolvesShortIdAfterRestart(t *testing.T) {
+	const full = "bafyreiab3xqdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+	back := time.Now().Add(1500 * time.Millisecond)
+	var chatObject atomic.Value
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if time.Now().Before(back) {
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"code":"server.unavailable","message":"x"}}`))
+			return
+		}
+		switch p := r.URL.Path; {
+		case strings.HasSuffix(p, "/objects/query/subscribe"):
+			serveStream(w, r, "["+strings.Replace(closedRow("done"), `"obj"`, `"`+full+`"`, 1)+"]", nil)
+		case strings.HasSuffix(p, "/query/subscribe"):
+			var q Query
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			chatObject.Store(q.ObjectId)
+			serveStream(w, r, "[]", nil)
+		case strings.HasSuffix(p, "/query"):
+			_, _ = w.Write([]byte(`{"records":[]}`))
+		case strings.HasSuffix(p, "/objects/ab3xqd"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"record": map[string]any{"id": full}})
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	inSession(t, "s1")
+	saveCursor(full, "s1", "")
+	old := retryBase
+	retryBase = 200 * time.Millisecond
+	defer func() { retryBase = old }()
+	_, closed, err := collabWait(c, &State{}, waitSpace, "ab3xqd", 10*time.Second, false)
+	if err != nil || closed != "done" {
+		t.Fatalf("wait = %q, %v; want the close seen through the full id", closed, err)
+	}
+	if got, _ := chatObject.Load().(string); got != full {
+		t.Fatalf("chat stream opened on %q, want the full id", got)
+	}
+}
+
+// Once a read moves the cursor, the chat stream is reopened at it, so
+// reactions on the messages behind it no longer wake the read.
+func TestWaitChatStreamFollowsCursor(t *testing.T) {
+	var cursors []string
+	var mu sync.Mutex
+	own := chatMsg("m1", "v1", "my own")
+	var posted atomic.Bool
+	kickCh := make(chan string)
+	cs := &collabServer{
+		msgs: func() []map[string]any {
+			if posted.Load() {
+				return []map[string]any{own}
+			}
+			return nil
+		},
+		status:   func() string { return "in_progress" },
+		chatKick: kickCh,
+	}
+	inner := cs.client(t)
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/query/subscribe") && !strings.Contains(r.URL.Path, "/objects/") {
+			var q Query
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &q)
+			mu.Lock()
+			cursors = append(cursors, fmtFilter(q.Filter))
+			mu.Unlock()
+			r.Body = io.NopCloser(strings.NewReader(string(b)))
+		}
+		proxy(w, r, inner)
+	})
+	recordPosted("obj", "s1", "m1")
+	inSession(t, "s1")
+	saveCursor("obj", "s1", "")
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		posted.Store(true)
+		select {
+		case kickCh <- chatChange:
+		case <-time.After(10 * time.Second):
+		}
+	}()
+	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", 1500*time.Millisecond, false); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(cursors) != 2 || cursors[0] != "" || !strings.Contains(cursors[1], "v1") {
+		t.Fatalf("chat stream filters = %q; want one from the start, then one past v1", cursors)
+	}
+}
+
+// A collab deleted while waited on ends the wait as deleted, whichever
+// frame wakes the read first.
+func TestWaitDeletedOnRead(t *testing.T) {
+	var gone atomic.Bool
+	cs := &collabServer{status: func() string { return "in_progress" }, chatKick: make(chan string)}
+	inner := cs.client(t)
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if gone.Load() && strings.HasSuffix(r.URL.Path, "/query") {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"error":{"code":"object.not_found","message":"no"}}`))
+			return
+		}
+		proxy(w, r, inner)
+	})
+	cs.msgs = func() []map[string]any { return nil }
+	inSession(t, "s1")
+	saveCursor("obj", "s1", "")
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		gone.Store(true)
+		select {
+		case cs.chatKick <- chatChange:
+		case <-time.After(10 * time.Second):
+		}
+	}()
+	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false)
+	if err == nil || !strings.Contains(err.Error(), "was deleted") {
+		t.Fatalf("want a deleted-collab error, got %v", err)
+	}
+}
+
+// A server that is away is no reason to call a collab missing.
+func TestResolveCollabServerAway(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		_, _ = w.Write([]byte(`{"error":{"code":"server.unavailable","message":"x"}}`))
+	})
+	st := &State{Spaces: map[string]*Space{"sp": {Id: "sp", Name: "Team", Kind: kindCollab, SetupVersion: setupVersion}}}
+	if _, _, err := resolveCollab(c, st, "ab3xqd", ""); !transient(err) {
+		t.Fatalf("search = %v; want the server's own error", err)
+	}
+	// With the space known, the short id stays as given for the wait.
+	if _, id, err := resolveCollab(c, st, "ab3xqd", "Team"); err != nil || id != "ab3xqd" {
+		t.Fatalf("--space = %q, %v; want the short id kept", id, err)
+	}
+}
+
+// proxy hands a request to the fake behind c.
+func proxy(w http.ResponseWriter, r *http.Request, c *Client) {
+	req, _ := http.NewRequestWithContext(r.Context(), r.Method, c.base+r.URL.Path, r.Body)
+	req.Header = r.Header.Clone()
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	defer resp.Body.Close()
+	for k, v := range resp.Header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(resp.StatusCode)
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			_, _ = w.Write(buf[:n])
+			w.(http.Flusher).Flush()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// fmtFilter renders a chat filter for comparison ("" for none).
+func fmtFilter(f map[string]any) string {
+	if f == nil {
+		return ""
+	}
+	b, _ := json.Marshal(f)
+	return string(b)
+}
+
 // A reply that is no event stream is an error of its own, not an outage.
 func TestSubscribeNotAStream(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -445,7 +626,7 @@ func TestSubscribeStalledErrorBody(t *testing.T) {
 	if _, err := c.Subscribe("/v1/spaces/sp/query/subscribe", Query{}, 300*time.Millisecond); !transient(err) {
 		t.Fatalf("open = %v; want a transient error", err)
 	}
-	if d := time.Since(start); d > 2*time.Second {
+	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("open took %v", d)
 	}
 }

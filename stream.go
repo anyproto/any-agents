@@ -188,10 +188,8 @@ func closedError(data []byte) error {
 	case "object_deleted":
 		return errObjectDeleted
 	case "open_failed":
-		// As the contract asks: a 4xx refuses the request, a 5xx is retried.
-		if c.Status >= 500 {
-			return &streamEndError{"open failed: " + c.Code + " " + c.Message}
-		}
+		// The envelope a refused open would have answered: transient
+		// decides on it as on any reply.
 		return &apiError{Status: c.Status, Code: c.Code, Message: c.Message}
 	}
 	return &streamEndError{c.Reason}
