@@ -626,6 +626,12 @@ func TestCountReadsPastRenumbered(t *testing.T) {
 	inSession(t, "s1")
 	markSeen("obj", "s1", seenOf(before))
 	markSeen("obj", "s2", seenOf(before[:10]))
+	countBudget = 0 // one page of 200 bodies, all renumbered
+	n := newMessageCount(c, st, sp, "obj", "s1", 10)
+	countBudget = 2 * time.Second
+	if n != 1 {
+		t.Fatalf("count out of budget = %d, want 1 for the bodies left unread", n)
+	}
 	if n := newMessageCount(c, st, sp, "obj", "s1", 10); n != 1 {
 		t.Fatalf("count = %d, want the reply past 250 renumbered messages", n)
 	}
