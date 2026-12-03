@@ -266,7 +266,8 @@ Semantics
   rebuilt store. An edit moves the version of `modifiedAt`, two edits in
   one second included, and the message is handed over again; reactions
   and read marks move nothing, and a version that moves over the same
-  content (a store rebuilt from the network) is taken in silently. A
+  content (a store rebuilt from the network) is taken in silently, on
+  every set on the machine that holds the message, as reads meet it. A
   message the session wrote is never handed over, so the member's other
   sessions and every human (the account's own, steering from the app)
   count as others. `wait` marks what it hands over once it is printed.
@@ -277,9 +278,11 @@ Semantics
   keeps a copy of its own from its first join, say or wait; on a machine
   that never read the collab it starts with every message seen and is
   told how many earlier messages `collab show` prints. The cursor an
-  earlier release kept is taken in as the messages at or below it, again
-  whenever a wait of that binary still running moves it; the set lives
-  in a file of its own, so that wait never overwrites it.
+  earlier release kept is taken in as the messages at or below it; when
+  a wait of that binary still running moves it, the messages it passed
+  since are taken in too, and a message that synced in below the cursor
+  the set took in stays new. The set lives in a file of its own, so that
+  wait never overwrites it.
 - `say` records a send before it goes out and its message id once the
   server returns it, so a wait reading meanwhile, or after a send that
   failed once the server took it, knows the session's own message; an
@@ -289,8 +292,11 @@ Semantics
   on a closed status. A chat frame that adds a message or moves a
   `modifiedAt` or its version wakes a read of every message's id,
   `modifiedAt` and version, and of the bodies that may be new; a
-  reaction or a read mark wakes nothing. It takes the close from the status stream itself. A stream the server ends (restart,
-  logout, overflow) or that stays silent past the keepalives is reopened
+  reaction or a read mark wakes nothing. The chat stream is drained
+  while a read runs, its frames gathered by message, so the server never
+  ends it for a reader that fell behind. It takes the close from the
+  status stream itself. A stream the server ends (restart, logout,
+  overflow) or that stays silent past the keepalives is reopened
   through the outage backoff; a deleted collab ends the wait.
 - A member who already agreed to close posts no second vote, so the
   member's other sessions are not woken by a repeat.

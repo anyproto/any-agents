@@ -164,6 +164,42 @@ func TestLegacyCursorBecomesSet(t *testing.T) {
 	}
 }
 
+// A message that syncs in below the cursor the set took in was never
+// printed by the earlier binary's wait: it stays new once that wait moves
+// the cursor on.
+func TestLegacyCursorKeepsLateNew(t *testing.T) {
+	m := func(id, ver string) map[string]any { return chatMsg(id, ver, id) }
+	var cur atomic.Value
+	cur.Store([]map[string]any{m("m1", "v1"), m("m3", "v3"), m("m4", "v4"), m("m5", "v5")})
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"records": cur.Load()})
+	})
+	write := func(body string) {
+		p := cursorPath("obj", "s1")
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() string {
+		t.Helper()
+		s, _, err := loadSeen(c, &Space{Id: "sp"}, "obj", "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idsIn(s)
+	}
+	write(`{"last":"v3"}`)
+	if s := load(); s != "m1,m3" {
+		t.Fatalf("converted = %v", s)
+	}
+	cur.Store([]map[string]any{m("m1", "v1"), m("m2", "v2.5"), m("m3", "v3"), m("m4", "v4"), m("m5", "v5")})
+	write(`{"last":"v5"}`)
+	if s := load(); s != "m1,m3,m4,m5" {
+		t.Fatalf("after the cursor moved = %v, want the late m2 left new", s)
+	}
+}
+
 // modifiedAt counts as one instant however it is written; sets handed by
 // different sessions keep the later entry.
 func TestModifiedAtNormalized(t *testing.T) {
@@ -223,9 +259,42 @@ func TestChatWakes(t *testing.T) {
 		{"unreadable", frame("changes", `{`), true},
 		{"snapshot", frame("snapshot", `{"records":[]}`), true},
 	} {
-		if got := chatWakes(c.f, seen); got != c.want {
+		g := newChatGather()
+		g.add(c.f)
+		if got := g.wakes(seen); got != c.want {
 			t.Errorf("%s: wakes = %v, want %v", c.name, got, c.want)
 		}
+		if g.wakes(seen) {
+			t.Errorf("%s: wakes again with nothing gathered since", c.name)
+		}
+	}
+	// Frames gathered over a read coalesce: a reaction after an edit of
+	// the same message still wakes, and one moved doc among many does.
+	g := newChatGather()
+	g.add(frame("changes", `[{"updated":[{"doc":{"id":"m1","modifiedAt":{"$date":1000},"_ver":{"id":"v1","modifiedAt":"v1"}}}]}]`))
+	g.add(frame("changes", `[{"updated":[{"doc":{"id":"m9"}}]}]`))
+	if !g.wakes(seen) {
+		t.Error("a moved message among gathered frames does not wake")
+	}
+}
+
+// The chat stream is drained while nobody takes what gathered: a reader
+// that falls behind gets the stream ended by the server.
+func TestGatherChatDrains(t *testing.T) {
+	s := &eventStream{frames: make(chan sseFrame)}
+	g := gatherChat(s)
+	f := sseFrame{event: "changes", data: []byte(`[{"updated":[{"doc":{"id":"m1"}}]}]`)}
+	for i := range 1000 {
+		select {
+		case s.frames <- f:
+		case <-time.After(time.Second):
+			t.Fatalf("frame %d not drained", i)
+		}
+	}
+	close(s.frames)
+	<-g.done
+	if !g.wakes(seenSet{}) {
+		t.Fatal("what gathered was lost")
 	}
 }
 
@@ -348,7 +417,7 @@ func chatServer(t *testing.T, msgs []map[string]any) *Client {
 
 func chatMsg(id, ver, text string) map[string]any {
 	return map[string]any{"id": id, "text": text, "creator": "me", "agent": map[string]any{"name": "Claude (me)", "done": true},
-		"_ver": map[string]any{"id": ver}, "createdAt": float64(time.Now().Unix())}
+		"_ver": map[string]any{"id": ver, "modifiedAt": ver}, "createdAt": float64(time.Now().Unix())}
 }
 
 // Two sessions of one member in one collab: each one's wait wakes on the
@@ -399,8 +468,20 @@ func TestWaitSkipsOwnMessage(t *testing.T) {
 // A machine that never read the collab starts with every message seen and
 // says how many it skipped.
 func TestSeedSeenNamesSkipped(t *testing.T) {
-	c := chatServer(t, []map[string]any{chatMsg("m1", "v1", "a"), chatMsg("m2", "v2", "b")})
+	var many []map[string]any
+	for i := range showTail + 5 {
+		many = append(many, chatMsg("b"+strconv.Itoa(i), "w"+strconv.Itoa(100+i), "backlog"))
+	}
 	errOut := capture(t, &os.Stderr, func() {
+		if err := seedSeen(chatServer(t, many), &Space{Id: "sp"}, "big", "s1"); err != nil {
+			t.Error(err)
+		}
+	})
+	if want := " -n " + strconv.Itoa(showTail+5) + "` prints them"; !strings.Contains(errOut, want) {
+		t.Fatalf("seed notice = %q; want the tail that holds the backlog (%q)", errOut, want)
+	}
+	c := chatServer(t, []map[string]any{chatMsg("m1", "v1", "a"), chatMsg("m2", "v2", "b")})
+	errOut = capture(t, &os.Stderr, func() {
 		if err := seedSeen(c, &Space{Id: "sp"}, "obj", "s1"); err != nil {
 			t.Error(err)
 		}
@@ -408,7 +489,7 @@ func TestSeedSeenNamesSkipped(t *testing.T) {
 	if s, _, _ := loadSeen(nil, &Space{}, "obj", "s1"); idsIn(s) != "m1,m2" {
 		t.Fatalf("seeded set = %v, want both messages", s)
 	}
-	if !strings.Contains(errOut, "2 earlier message(s)") {
+	if !strings.Contains(errOut, "2 earlier message(s)") || strings.Contains(errOut, " -n ") {
 		t.Fatalf("seed notice = %q", errOut)
 	}
 }
@@ -457,6 +538,11 @@ func TestPrintMessagesTagsSigner(t *testing.T) {
 // the counts make: the tail (a limit, newest first), ids by $in, and the
 // whole chat.
 func shownServer(t *testing.T, msgs []map[string]any) *Client {
+	return countingServer(t, msgs, new(atomic.Int64))
+}
+
+// countingServer is shownServer counting the reads by id.
+func countingServer(t *testing.T, msgs []map[string]any, byIds *atomic.Int64) *Client {
 	return newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/query") || strings.Contains(r.URL.Path, "/objects/") {
 			_, _ = w.Write([]byte(`{}`))
@@ -466,6 +552,7 @@ func shownServer(t *testing.T, msgs []map[string]any) *Client {
 		_ = json.NewDecoder(r.Body).Decode(&q)
 		out := msgs
 		if in, ok := q.Filter["id"].(map[string]any); ok {
+			byIds.Add(1)
 			want := map[string]bool{}
 			for _, id := range in["$in"].([]any) {
 				want[id.(string)] = true
@@ -514,5 +601,39 @@ func TestShowPrintsUnseenOutsideTail(t *testing.T) {
 	}
 	if n := newMessageCount(c, st, sp, "fresh", "s9", 10); n != 0 {
 		t.Fatalf("%d new after a first show, want 0", n)
+	}
+}
+
+// After a store rebuilt from the network renumbers every version, the
+// count reads past the quiet messages to a real reply, and settles them
+// on every set that holds them: the next count reads no body.
+func TestCountReadsPastRenumbered(t *testing.T) {
+	var before, after []map[string]any
+	for i := range 250 {
+		m := chatMsg("m"+strconv.Itoa(i), "a"+strconv.Itoa(1000+i), "said "+strconv.Itoa(i))
+		before = append(before, m)
+		after = append(after, edit(m, "b"+strconv.Itoa(1000+i), "2026-12-03T10:00:00.000Z", "said "+strconv.Itoa(i)))
+	}
+	for i := range before {
+		before[i]["modifiedAt"] = map[string]any{"$date": "2026-12-03T10:00:00.000Z"}
+	}
+	reply := chatMsg("r1", "b9999", "the reply")
+	reply["creator"] = "helper"
+	after = append(after, reply)
+	var byIds atomic.Int64
+	c := countingServer(t, after, &byIds)
+	st, sp := &State{Identity: "me"}, &Space{Id: "sp"}
+	inSession(t, "s1")
+	markSeen("obj", "s1", seenOf(before))
+	markSeen("obj", "s2", seenOf(before[:10]))
+	if n := newMessageCount(c, st, sp, "obj", "s1", 10); n != 1 {
+		t.Fatalf("count = %d, want the reply past 250 renumbered messages", n)
+	}
+	reads := byIds.Load()
+	if n := newMessageCount(c, st, sp, "obj", "s1", 10); n != 1 || byIds.Load()-reads != 1 {
+		t.Fatalf("count again = %d with %d reads by id, want 1 with one read: the reply's", n, byIds.Load()-reads)
+	}
+	if s, _, _ := loadSeen(nil, sp, "obj", "s2"); s["m3"].Ver != "b1003" || len(s) != 10 {
+		t.Fatalf("s2's m3 = %+v (%d entries), want the moved version settled and nothing added", s["m3"], len(s))
 	}
 }
