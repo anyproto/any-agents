@@ -22,8 +22,8 @@ import (
 // agent_collab in a collab space, whose body states the request and
 // whose chat is the thread. The requester's agent opens it; helpers'
 // agents join and talk; whoever finishes closes it. The bridge keeps its
-// own cursor on the chat per collab and session (never the account's
-// read state, so the humans' unread badges stay intact).
+// own record of the messages it handed over per collab and session (never
+// the account's read state, so the humans' unread badges stay intact).
 
 var collabOpen = []string{"request", "in_progress"}
 
@@ -80,7 +80,7 @@ func resolveCollab(c *Client, st *State, ref, spaceFlag string, lazy bool) (*Spa
 }
 
 // fullObjectId turns a short id into the full one: routes resolve short
-// ids, filters and the cursor files do not.
+// ids, filters and the state files do not.
 func fullObjectId(c *Client, sp *Space, id string) (string, error) {
 	if !isShortId(id) {
 		return id, nil
@@ -354,7 +354,7 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 	if ci.sessionId != "" {
 		_ = c.MarkdownAppend(sp.st.private().Id, ci.sessionId, fmt.Sprintf("\nOpened collab [%s](%s) in %s.\n", name, globalLink(sp.Id, id), sp.Name))
 	}
-	saveCursor(id, currentSessionId(), "")
+	markSeen(id, currentSessionId(), seenSet{})
 	markEngaged(id)
 	_ = renderStatusPage(c, sp)
 	if get("announce") == "true" {
@@ -474,6 +474,22 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 	}
 	fmt.Println()
 	fmt.Println(strings.TrimSpace(body))
+	sid := currentSessionId()
+	seen, found, err := loadSeen(c, sp, id, sid)
+	if err != nil {
+		fatal(err)
+	}
+	if !found {
+		// A collab this machine never read: everything before the tail
+		// counts as seen, as the tail does. The index is read first, so a
+		// message that lands between the two reads and is not printed stays
+		// new.
+		idx, err := chatIndex(c, sp, id)
+		if err != nil {
+			fatal(err)
+		}
+		seen = seenOf(idx)
+	}
 	msgs, err := chatTail(c, sp, id, n)
 	if err != nil {
 		fatal(err)
@@ -484,9 +500,12 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 	}
 	markRead(c, st, sp, id, row, msgs)
 	printMessages(msgs, members, st.Identity)
-	// An empty chat saves an empty cursor: what is posted after the show
-	// counts, even once the session joins.
-	saveCursor(id, currentSessionId(), lastVer(msgs))
+	// What was printed is seen. Outside the tail a message the session
+	// was not handed (one that synced in late) and an edit it has not seen
+	// stay new for the next wait. An empty chat saves an empty set: what is
+	// posted after the show counts, even once the session joins.
+	seen.merge(seenOf(msgs))
+	markSeen(id, sid, seen)
 }
 
 // collabJoin adds me to the assignees and moves the request to in_progress.
@@ -501,12 +520,15 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 	if choiceOf(row, t, sp.prop("collab", "status")) == "request" {
 		pp["status"] = []string{"in_progress"}
 	}
-	// A session that read the collab keeps its cursor, so nothing posted
+	// A session that read the collab keeps its set, so nothing posted
 	// since `collab show` is lost; on a machine that never read it the
-	// cursor starts here. Taken first: a failed read leaves no half join.
+	// set starts here. Taken first: a failed read leaves no half join.
 	sid := currentSessionId()
-	shown, read := readCursor(cursorPath(id, sid))
-	if err := ensureCursor(c, st, sp, id, sid); err != nil {
+	shown, read, err := loadOwnSeen(c, sp, id, sid)
+	if err != nil {
+		return err
+	}
+	if err := ensureSeen(c, sp, id, sid); err != nil {
 		return err
 	}
 	if err := c.SetProperties(sp.Id, id, t, props(sp, "collab", pp)); err != nil {
@@ -520,7 +542,7 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 		if msgs, merr := chatTail(qc, sp, id, 50); err == nil && merr == nil {
 			var seen []map[string]any
 			for _, m := range msgs {
-				if verOf(m) <= shown {
+				if _, ok := shown[msgIdOf(m)]; ok {
 					seen = append(seen, m)
 				}
 			}
@@ -531,15 +553,15 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 }
 
 // collabSay posts one message as this account's agent and records it as
-// this session's. The cursor stays: others' messages that arrived before
-// this one are still unseen, and wait skips the session's own messages.
-// A first word on a machine that never read the collab starts the
-// cursor here, so a reply that lands before the wait starts is caught.
+// this session's. Others' messages that arrived before this one stay
+// unseen, and wait skips the session's own messages. A first word on a
+// machine that never read the collab starts the set here, so a reply
+// that lands before the wait starts is caught.
 // The send is recorded before it goes out, so a wait reading meanwhile
 // (or after a send that failed once the server took it) knows it.
 func collabSay(c *Client, st *State, sp *Space, id, text string) error {
 	sid := currentSessionId()
-	if err := ensureCursor(c, st, sp, id, sid); err != nil {
+	if err := ensureSeen(c, sp, id, sid); err != nil {
 		return err
 	}
 	key := textKey(text)
@@ -735,24 +757,23 @@ func rediscoverAddr(st *State) string {
 	return ""
 }
 
-// collabWait waits for a message newer than the session's cursor (by
-// default one this session did not write: the member's other sessions
-// count as others), the collab's close, or the timeout. It holds two
-// event streams, the chat after the cursor and the collab once closed,
-// and reads only when one of them changes.
+// collabWait waits for a message the session has not seen, or one edited
+// since (by default one this session did not write: the member's other
+// sessions count as others), the collab's close, or the timeout. It holds
+// two event streams, the whole chat and the collab once closed, and reads
+// only when one of them changes.
 //
 // ready, when set, gets the full id once, before the first read.
 func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duration, all bool, ready func(id string)) ([]map[string]any, string, error) {
 	deadline := time.Now().Add(timeout)
 	sid := currentSessionId()
-	// No cursor of its own: the session copies where the machine is; on a
-	// machine that never read the collab the backlog is `collab show`'s
-	// job, so wait starts from now and names what it skipped. A collab
-	// opened here has an empty cursor and every reply counts. Taken inside
-	// the loop, after a short id is resolved, so a server that is down at
-	// the start is waited out instead of recording an empty cursor.
-	var cursor string
-	haveCursor, cursorChecked, cursorRead := false, false, false
+	// No set of its own: the session copies what the machine was handed;
+	// on a machine that never read the collab the backlog is `collab
+	// show`'s job, so wait starts from now and names what it skipped. A
+	// collab opened here has an empty set and every reply counts. Taken
+	// inside the loop, after a short id is resolved, so a server that is
+	// down at the start is waited out instead of recording an empty set.
+	var seen seenSet
 	// A restarting server (network error, 502-504, 401 auth.required, a
 	// stream it ends) is waited out silently: exiting would wake the agent
 	// for nothing. Backoff 2s doubling to 30s with jitter, reset once the
@@ -828,31 +849,39 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		}
 		return err
 	}
-	// read takes the messages after the cursor and moves the cursor past
-	// them, until one to report turns up or the chat is read out.
+	// read hands over the messages the session has not seen or that were
+	// edited since, oldest first, a page or so at a time. Its own messages
+	// are marked seen on the way, however many there are. A wake by
+	// anything else (a reaction, a read mark) finds nothing.
 	read := func() ([]map[string]any, error) {
-		for {
-			prev := cursor
-			msgs, err := chatSince(req(), sp, id, cursor, 50)
+		idx, err := chatIndex(req(), sp, id)
+		if err != nil {
+			return nil, gone(err)
+		}
+		ids := seen.fresh(idx)
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		own := ownPostsOf(id, sid)
+		got := seenSet{}
+		var out []map[string]any
+		for len(ids) > 0 && len(out) < waitPage {
+			n := min(len(ids), waitPage)
+			msgs, err := chatByIds(req(), sp, id, ids[:n])
 			if err != nil {
 				return nil, gone(err)
 			}
-			out := msgs
-			if !all {
-				out = unseen(msgs, ownPostsOf(id, sid), st.Identity)
-			}
-			if len(msgs) > 0 {
-				cursor = lastVer(msgs)
-				if saved, _ := loadCursor(id, sid); cursor > saved {
-					saveCursor(id, sid, cursor)
+			ids = ids[n:]
+			for _, m := range msgs {
+				got[msgIdOf(m)] = modOf(m)
+				if all || !own.wrote(m, st.Identity) {
+					out = append(out, m)
 				}
 			}
-			// A cursor that did not move would fetch the same page again;
-			// the next change wakes the read instead.
-			if len(out) > 0 || len(msgs) < 50 || cursor <= prev {
-				return out, nil
-			}
 		}
+		seen.merge(got)
+		markSeen(id, sid, got)
+		return out, nil
 	}
 	// watch opens both streams before the first read, so a change after a
 	// read always wakes the next one.
@@ -868,46 +897,35 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			ready(id)
 			ready = nil
 		}
-		if !cursorChecked {
-			_, haveCursor = readCursor(cursorPath(id, sid))
-			cursorChecked = true
-		}
-		if !haveCursor {
-			if err := ensureCursor(req(), st, sp, id, sid); err != nil {
-				return nil, "", err
+		if seen == nil {
+			if err := ensureSeen(req(), sp, id, sid); err != nil {
+				return nil, "", gone(err)
 			}
-			haveCursor = true
-		}
-		if !cursorRead {
-			// Read once: another wait of this session that advances the
-			// cursor must not hide the message from this one.
-			cursor, _ = loadCursor(id, sid)
-			cursorRead = true
+			// Loaded once: another wait of this session that hands a
+			// message over must not hide it from this one.
+			s, _, err := loadSeen(req(), sp, id, sid)
+			if err != nil {
+				return nil, "", gone(err)
+			}
+			seen = s
 		}
 		// A slow snapshot comes with keepalives, so the stall watchdog
 		// does not end it; snapshotCap does.
 		snapFor := func() time.Duration { return min(left(), snapshotCap) }
-		// The chat frames only wake the read, so they carry ids alone.
-		openChat := func() (*eventStream, error) {
-			s, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/query/subscribe", Query{
-				ObjectId: id, Dataset: "chat_messages", Filter: sinceFilter(cursor), Sort: []string{"_ver.id", "id"},
-				Projection: map[string]any{"id": 1},
-			}, bound())
-			if err != nil {
-				return nil, gone(err)
-			}
-			if _, err := s.awaitSnapshot(snapFor()); err != nil {
-				s.Close()
-				return nil, gone(err)
-			}
-			return s, nil
-		}
-		chat, err := openChat()
+		// The stream holds the whole chat: a message that syncs in late
+		// lands between messages already read, anywhere in it. Its frames
+		// carry ids and modifiedAt, enough to tell a new or edited message
+		// from a reaction or a read mark without a read.
+		chat, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/query/subscribe", Query{
+			ObjectId: id, Dataset: "chat_messages", Sort: []string{"_ver.id", "id"}, Projection: indexProjection,
+		}, bound())
 		if err != nil {
-			return nil, "", err
+			return nil, "", gone(err)
 		}
-		defer func() { chat.Close() }()
-		chatCursor := cursor
+		defer chat.Close()
+		if _, err := chat.awaitSnapshot(snapFor()); err != nil {
+			return nil, "", gone(err)
+		}
 		shut, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/objects/query/subscribe", Query{
 			Filter: map[string]any{"id": id, propPath(sp, "collab", "status"): map[string]any{"$in": []string{"done", "canceled"}}},
 			Sort:   []string{"id"},
@@ -947,37 +965,30 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		}
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
-		for {
-			out, err := read()
-			if err != nil {
-				return nil, "", ended(err)
-			}
-			// The outage ends with a read that went through: streams that
-			// open while reads fail are still an outage.
-			downSince = time.Time{}
-			if len(out) > 0 {
-				return out, "", nil
+		for wake := true; ; {
+			if wake {
+				out, err := read()
+				if err != nil {
+					return nil, "", ended(err)
+				}
+				// The outage ends with a read that went through: streams
+				// that open while reads fail are still an outage.
+				downSince = time.Time{}
+				if len(out) > 0 {
+					return out, "", nil
+				}
 			}
 			if closedAs != "" {
 				return nil, closedAs, nil
 			}
-			if cursor != chatCursor {
-				// The chat stream follows the cursor, or reactions on the
-				// messages behind it (read receipts) would keep waking the
-				// read. What lands meanwhile is read after the new snapshot.
-				next, err := openChat()
-				if err != nil {
-					return nil, "", ended(err)
-				}
-				chat.Close()
-				chat, chatCursor = next, cursor
-				continue
-			}
+			// A status frame wakes the read too: messages win over a close.
+			wake = true
 			select {
-			case _, ok := <-chat.frames:
+			case f, ok := <-chat.frames:
 				if !ok {
 					return nil, "", ended(chat.err)
 				}
+				wake = chatWakes(f, seen)
 			case f, ok := <-shut.frames:
 				if !ok {
 					return nil, "", ended(shut.err)
@@ -1087,17 +1098,34 @@ func collabDigest(c *Client, st *State, sessionId string) string {
 	return b.String()
 }
 
-// newMessageCount counts the messages after the session's cursor that it
-// did not write itself (capped at limit).
+// newMessageCount counts the messages the session has not seen, or that
+// were edited since, and that it did not write itself (capped at limit).
 func newMessageCount(c *Client, st *State, sp *Space, id, sid string, limit int) int {
-	cursor, _ := loadCursor(id, sid)
-	// Read past the session's own messages: a run of them must not hide a
-	// reply behind the limit.
-	msgs, err := chatSince(c, sp, id, cursor, 200)
+	seen, _, err := loadSeen(c, sp, id, sid)
 	if err != nil {
 		return 0
 	}
-	return min(len(unseen(msgs, ownPostsOf(id, sid), st.Identity)), limit)
+	idx, err := chatIndex(c, sp, id)
+	if err != nil {
+		return 0
+	}
+	// The session's recorded messages are dropped by id; the bodies are
+	// read only for sends still in flight, matched by text.
+	own := ownPostsOf(id, sid)
+	var ids []string
+	for _, x := range seen.fresh(idx) {
+		if !own.ids[x] {
+			ids = append(ids, x)
+		}
+	}
+	if len(ids) == 0 {
+		return 0
+	}
+	msgs, err := chatByIds(c, sp, id, ids[:min(len(ids), 200)])
+	if err != nil {
+		return 0
+	}
+	return min(len(unseen(msgs, own, st.Identity)), limit)
 }
 
 func msgIdOf(m map[string]any) string {
@@ -1106,11 +1134,6 @@ func msgIdOf(m map[string]any) string {
 }
 
 // --- chat reads ---
-
-// chatSince reads messages after a version cursor, oldest first.
-func chatSince(c *Client, sp *Space, objectId, cursor string, limit int) ([]map[string]any, error) {
-	return c.QueryRecords(sp.Id, objectId, "chat_messages", sinceFilter(cursor), []string{"_ver.id"}, limit)
-}
 
 // closedIn reads a frame of the status stream, whose window holds the
 // collab's row only while it is done or canceled, and returns the status
@@ -1159,19 +1182,6 @@ func closedIn(f sseFrame, sp *Space, cur string) (string, error) {
 		}
 	}
 	return cur, nil
-}
-
-// sinceFilter matches the messages posted or edited after a version
-// cursor; nil (every message) for an empty one.
-func sinceFilter(cursor string) map[string]any {
-	if cursor == "" {
-		return nil
-	}
-	// _ver.id is the creation version; an edit moves _ver.text only.
-	return map[string]any{"$or": []any{
-		map[string]any{"_ver.id": map[string]any{"$gt": cursor}},
-		map[string]any{"_ver.text": map[string]any{"$gt": cursor}},
-	}}
 }
 
 // chatTail reads the newest n messages, oldest first.
@@ -1374,97 +1384,7 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// --- cursors ---
-
-// Each harness session keeps its own cursor per collab, so one session
-// reading a collab never hides a message from another. A call outside a
-// session writes the collab's plain cursor.
-func cursorPath(objectId, sid string) string {
-	name := objectId
-	if sid != "" {
-		name += "." + fileSafe(sid)
-	}
-	return filepath.Join(stateDir(), "collab", name+".json")
-}
-
-func readCursor(path string) (string, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	var cur struct {
-		Last string `json:"last"`
-	}
-	_ = json.Unmarshal(b, &cur)
-	return cur.Last, true
-}
-
-// loadCursor returns the last message version the session saw and
-// whether a cursor exists at all: an empty cursor that exists means
-// "nothing seen yet" (the collab was just opened here), no cursor means
-// a collab this machine never read. A session without a cursor of its
-// own (a new one, or one that took over) and a call outside a session
-// start from the newest cursor on this machine, where the member is.
-func loadCursor(objectId, sid string) (string, bool) {
-	if sid != "" {
-		if v, ok := readCursor(cursorPath(objectId, sid)); ok {
-			return v, true
-		}
-	}
-	paths, _ := filepath.Glob(filepath.Join(stateDir(), "collab", objectId+".*.json"))
-	paths = append(paths, cursorPath(objectId, ""))
-	best, found := "", false
-	for _, p := range paths {
-		if v, ok := readCursor(p); ok {
-			if !found || v > best {
-				best = v
-			}
-			found = true
-		}
-	}
-	return best, found
-}
-
-// ensureCursor gives a session that takes part in a collab a cursor of
-// its own: a copy of where the machine is (so another session's reads no
-// longer move it), or on a machine that never read the collab a seed.
-func ensureCursor(c *Client, st *State, sp *Space, id, sid string) error {
-	if _, own := readCursor(cursorPath(id, sid)); own {
-		return nil
-	}
-	if v, ok := loadCursor(id, sid); ok {
-		saveCursor(id, sid, v)
-		return nil
-	}
-	return seedCursor(c, st, sp, id, sid)
-}
-
-// seedCursor starts the cursor of a collab this machine never read at
-// the chat's newest message. Every message counts for the agent (its
-// user may be steering it from the app), so the skipped ones are named
-// with the command that prints them.
-func seedCursor(c *Client, st *State, sp *Space, id, sid string) error {
-	msgs, err := chatTail(c, sp, id, 50)
-	if err != nil {
-		return err
-	}
-	saveCursor(id, sid, lastVer(msgs))
-	if n := len(unseen(msgs, ownPostsOf(id, sid), st.Identity)); n > 0 {
-		count := fmt.Sprint(n)
-		if len(msgs) == 50 {
-			count += "+"
-		}
-		fmt.Fprintf(os.Stderr, "any-agents: this machine had not read this collab: %s earlier message(s) are not shown here — `any-agents collab show %s` prints them\n", count, globalLink(sp.Id, id))
-	}
-	return nil
-}
-
-func saveCursor(objectId, sid, last string) {
-	p := cursorPath(objectId, sid)
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	b, _ := json.Marshal(map[string]string{"last": last})
-	_ = writePrivateFile(p, b) // a rename: a concurrent reader never sees half a cursor
-}
+// --- own posts ---
 
 // Posted messages: what each session wrote, one tab-separated line per
 // event — "<session> #<text key> <unix time>" before a send, "<session>
@@ -1644,29 +1564,6 @@ func doneWhenOf(body string) string {
 		lines = append(lines, strings.TrimLeft(l, "-* "))
 	}
 	return trunc(strings.Join(lines, " "), 600)
-}
-
-// maxVerOf is the newest version of a message: its creation version or,
-// after an edit, the version of its text.
-func maxVerOf(m map[string]any) string {
-	v := verOf(m)
-	if ver, ok := m["_ver"].(map[string]any); ok {
-		if t, _ := ver["text"].(string); t > v {
-			v = t
-		}
-	}
-	return v
-}
-
-// lastVer is the newest version among messages, the cursor to save.
-func lastVer(msgs []map[string]any) string {
-	last := ""
-	for _, m := range msgs {
-		if v := maxVerOf(m); v > last {
-			last = v
-		}
-	}
-	return last
 }
 
 func currentSessionId() string { return os.Getenv(currentTool().SessionEnv()) }

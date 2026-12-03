@@ -333,7 +333,7 @@ func hookPrompt(tool Tool) {
 
 // unreadCollabNotice names the open collabs I am part of that have
 // messages this session has not read, or "". It nags on every prompt
-// until `collab show` or `collab wait` advances the cursor.
+// until `collab show` or `collab wait` hands the messages over.
 func unreadCollabNotice(c *Client, st *State, sessionId string) string {
 	var items []string
 	for _, sp := range st.collabs() {
