@@ -113,7 +113,7 @@ func TestWaitWakesOnChatChange(t *testing.T) {
 	}
 	c := cs.client(t)
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	idleReads := make(chan int32, 1)
 	go func() {
 		time.Sleep(2500 * time.Millisecond)
@@ -151,7 +151,7 @@ func TestWaitWakesOnClose(t *testing.T) {
 			}
 			c := cs.client(t)
 			inSession(t, "s1")
-			saveCursor("obj", "s1", "")
+			markSeen("obj", "s1", seenSet{})
 			want := tc.at
 			if tc.change != "" {
 				want = "done"
@@ -204,7 +204,7 @@ func TestWaitHungOpenKeepsTimeout(t *testing.T) {
 		_, _ = w.Write([]byte(`{}`))
 	})
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	start := time.Now()
 	_, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false, nil)
 	var down *serverDownError
@@ -231,7 +231,7 @@ func TestWaitFailureAtDeadlineIsTimeout(t *testing.T) {
 		}
 	})
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	if out, closed, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Second, false, nil); err != nil || closed != "" || len(out) != 0 {
 		t.Fatalf("wait = %v, %q, %v; want a plain timeout", out, closed, err)
 	}
@@ -263,7 +263,7 @@ func TestWaitSlowSnapshot(t *testing.T) {
 		}
 	})
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", 2*time.Second, false, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestWaitEndsOnDeletedCollab(t *testing.T) {
 		}
 	})
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "was deleted") {
 		t.Fatalf("want a deleted-collab error, got %v", err)
@@ -391,7 +391,7 @@ func TestWaitBacksOffStreamEnds(t *testing.T) {
 		}
 	})
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	if _, _, err := collabWait(c, &State{}, waitSpace, "obj", 2*time.Second, false, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -402,28 +402,57 @@ func TestWaitBacksOffStreamEnds(t *testing.T) {
 	}
 }
 
-// A page of the session's own messages that does not move the cursor is
-// read once, not again and again.
-func TestWaitDrainStopsWhenCursorStalls(t *testing.T) {
+// A reaction or a read mark on a message already handed over reaches the
+// chat stream but wakes no read.
+func TestWaitReactionDoesNotRead(t *testing.T) {
+	msg := chatMsg("m1", "v1", "handed")
+	msg["modifiedAt"] = map[string]any{"$date": "2026-12-03T10:00:00.000Z"}
+	cs := &collabServer{
+		msgs:     func() []map[string]any { return []map[string]any{msg} },
+		status:   func() string { return "in_progress" },
+		chatKick: make(chan string),
+	}
+	// an edited message: the version of modifiedAt is not the creation one
+	msg["_ver"] = map[string]any{"id": "v1", "text": "v3", "modifiedAt": "v3"}
+	c := cs.client(t)
+	inSession(t, "s1")
+	markSeen("obj", "s1", seenOf([]map[string]any{msg}))
+	kick(cs.chatKick, 300*time.Millisecond, `[{"versionId":"v","updated":[{"id":"m1","doc":{"id":"m1","modifiedAt":{"$date":"2026-12-03T10:00:00.000Z"},"_ver":{"id":"v1","*":"v3","reactions":{"🦊":{"acc":"v9"}}}}}]}]`)
+	out, _, err := collabWait(c, &State{Identity: "other"}, waitSpace, "obj", 1500*time.Millisecond, false, nil)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("wait = %v, %v; want a timeout", out, err)
+	}
+	if n := cs.reads.Load(); n != 1 {
+		t.Fatalf("read the chat %d times, want only the first read", n)
+	}
+}
+
+// More than a page of the session's own messages is marked seen in one
+// wake, without waking the wait.
+func TestWaitDrainsOwnMessages(t *testing.T) {
 	var page []map[string]any
 	cs := &collabServer{msgs: func() []map[string]any { return page }, status: func() string { return "in_progress" }}
 	c := cs.client(t) // first: it moves the state home to a temp dir
-	for i := range 50 {
+	for i := range waitPage + 10 {
 		id := "m" + strconv.Itoa(i)
 		recordPosted("obj", "s1", id)
 		page = append(page, map[string]any{"id": id, "text": "mine", "creator": "me"})
 	}
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	start := time.Now()
 	if _, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Second, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	if n := cs.reads.Load(); n != 1 {
-		t.Fatalf("read the chat %d times, want 1", n)
-	}
 	if d := time.Since(start); d < 900*time.Millisecond {
 		t.Fatalf("returned after %v: the own messages woke the wait", d)
+	}
+	if s, _, _ := loadSeen(nil, waitSpace, "obj", "s1"); len(s) != waitPage+10 {
+		t.Fatalf("%d messages marked seen, want %d", len(s), waitPage+10)
+	}
+	// an index read and two pages of bodies
+	if n := cs.reads.Load(); n != 3 {
+		t.Fatalf("read the chat %d times, want 3", n)
 	}
 }
 
@@ -456,7 +485,7 @@ func TestWaitResolvesShortIdAfterRestart(t *testing.T) {
 		}
 	})
 	inSession(t, "s1")
-	saveCursor(full, "s1", "")
+	markSeen(full, "s1", seenSet{})
 	old := retryBase
 	retryBase = 200 * time.Millisecond
 	defer func() { retryBase = old }()
@@ -473,10 +502,10 @@ func TestWaitResolvesShortIdAfterRestart(t *testing.T) {
 	}
 }
 
-// Once a read moves the cursor, the chat stream is reopened at it, so
-// reactions on the messages behind it no longer wake the read.
-func TestWaitChatStreamFollowsCursor(t *testing.T) {
-	var cursors []string
+// The chat stream holds the whole chat, opened once: a read that hands
+// a message over does not reopen it.
+func TestWaitChatStreamHoldsWholeChat(t *testing.T) {
+	var filters []string
 	var mu sync.Mutex
 	own := chatMsg("m1", "v1", "my own")
 	var posted atomic.Bool
@@ -498,7 +527,7 @@ func TestWaitChatStreamFollowsCursor(t *testing.T) {
 			b, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(b, &q)
 			mu.Lock()
-			cursors = append(cursors, fmtFilter(q.Filter))
+			filters = append(filters, fmtFilter(q.Filter))
 			mu.Unlock()
 			r.Body = io.NopCloser(strings.NewReader(string(b)))
 		}
@@ -506,7 +535,7 @@ func TestWaitChatStreamFollowsCursor(t *testing.T) {
 	})
 	recordPosted("obj", "s1", "m1")
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	go func() {
 		time.Sleep(300 * time.Millisecond)
 		posted.Store(true)
@@ -520,8 +549,11 @@ func TestWaitChatStreamFollowsCursor(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(cursors) != 2 || cursors[0] != "" || !strings.Contains(cursors[1], "v1") {
-		t.Fatalf("chat stream filters = %q; want one from the start, then one past v1", cursors)
+	if len(filters) != 1 || filters[0] != "" {
+		t.Fatalf("chat stream filters = %q; want one stream on the whole chat", filters)
+	}
+	if s, _, _ := loadSeen(nil, waitSpace, "obj", "s1"); len(s) != 1 {
+		t.Fatalf("seen = %v, want the own message marked", s)
 	}
 }
 
@@ -553,7 +585,7 @@ func TestWaitGoneOnRead(t *testing.T) {
 			})
 			cs.msgs = func() []map[string]any { return nil }
 			inSession(t, "s1")
-			saveCursor("obj", "s1", "")
+			markSeen("obj", "s1", seenSet{})
 			go func() {
 				time.Sleep(300 * time.Millisecond)
 				gone.Store(true)
@@ -591,7 +623,7 @@ func TestWaitReadOutageWithLiveStreams(t *testing.T) {
 		}
 	})
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	_, _, err := collabWait(c, &State{}, waitSpace, "obj", time.Minute, false, nil)
 	var down *serverDownError
 	if !errors.As(err, &down) {
@@ -747,7 +779,7 @@ func TestWaitDeletedOnLateOpenFailure(t *testing.T) {
 		}
 	})
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
+	markSeen("obj", "s1", seenSet{})
 	_, _, err := collabWait(c, &State{}, waitSpace, "obj", 10*time.Second, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "was deleted") {
 		t.Fatalf("want a deleted-collab error, got %v", err)
