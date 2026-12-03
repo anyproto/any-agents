@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -211,31 +212,75 @@ func later(a, b seenEntry) bool {
 	return a.Ver > b.Ver
 }
 
-// chatWakes reports whether a frame of the chat stream can carry
-// something to hand over: a message that entered the chat, or one whose
-// modifiedAt or its version moved. A reaction or a read mark moves
-// neither and wakes nothing. A frame it cannot read wakes the read.
-func chatWakes(f sseFrame, seen seenSet) bool {
-	if f.event != "changes" {
-		return true
-	}
+// chatGather drains the chat stream while the wait reads: the server
+// ends a stream whose reader falls behind (closed{overflow}). Frames
+// gather into one pending change, updated messages by id.
+type chatGather struct {
+	mu      sync.Mutex
+	entered bool                      // a message entered the chat, or a frame was not read
+	docs    map[string]map[string]any // updated messages, the latest frame's
+	ready   chan struct{}             // something came since the last take
+	done    chan struct{}             // the stream ended
+}
+
+func newChatGather() *chatGather {
+	return &chatGather{docs: map[string]map[string]any{}, ready: make(chan struct{}, 1), done: make(chan struct{})}
+}
+
+func gatherChat(s *eventStream) *chatGather {
+	g := newChatGather()
+	go func() {
+		defer close(g.done)
+		for f := range s.frames {
+			g.add(f)
+			select {
+			case g.ready <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	return g
+}
+
+func (g *chatGather) add(f sseFrame) {
 	var events []struct {
 		Added   []json.RawMessage `json:"added"`
 		Updated []struct {
 			Doc map[string]any `json:"doc"`
 		} `json:"updated"`
 	}
-	if err := json.Unmarshal(f.data, &events); err != nil {
-		return true
+	unread := f.event != "changes" || json.Unmarshal(f.data, &events) != nil
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if unread {
+		g.entered = true
+		return
 	}
 	for _, e := range events {
 		if len(e.Added) > 0 {
-			return true
+			g.entered = true
 		}
 		for _, u := range e.Updated {
-			if seen.moved(u.Doc) {
-				return true
-			}
+			g.docs[msgIdOf(u.Doc)] = u.Doc
+		}
+	}
+}
+
+// wakes takes what gathered and reports whether it can carry something to
+// hand over: a message that entered the chat, or one whose modifiedAt or
+// its version moved. A reaction or a read mark moves neither and wakes
+// nothing. A frame it cannot read wakes the read.
+func (g *chatGather) wakes(seen seenSet) bool {
+	g.mu.Lock()
+	entered, docs := g.entered, g.docs
+	g.entered, g.docs = false, map[string]map[string]any{}
+	g.mu.Unlock()
+	if entered {
+		return true
+	}
+	for _, d := range docs {
+		if seen.moved(d) {
+			return true
 		}
 	}
 	return false
@@ -302,10 +347,11 @@ func chatOnce(c *Client, sp *Space, objectId string) func() ([]map[string]any, e
 
 // loadSlot reads one session's set (sid "" the plain one); ok is false
 // when it has neither a set nor a cursor of an earlier release. Such a
-// cursor is taken in as every message at or below it, again whenever a
-// wait of the earlier binary moved it: what that wait printed counts as
-// handed. A message that synced in below that cursor before the upgrade
-// was never printed and counts as handed too.
+// cursor is taken in as every message at or below it; once a wait of the
+// earlier binary moves it, the messages it passed since are taken in as
+// they are now: that wait printed them. A message that synced in below
+// the cursor the set took in stays new; one that synced in below the
+// cursor before the upgrade was never printed and counts as handed.
 func loadSlot(objectId, sid string, chat func() ([]map[string]any, error)) (seenSet, bool, error) {
 	f, ok := readSeenFile(seenPath(objectId, sid))
 	b, err := os.ReadFile(cursorPath(objectId, sid))
@@ -326,7 +372,7 @@ func loadSlot(objectId, sid string, chat func() ([]map[string]any, error)) (seen
 			return nil, true, err
 		}
 		for _, m := range msgs {
-			if maxVerOf(m) <= cur.Last {
+			if v := maxVerOf(m); v <= cur.Last && (!ok || v > f.From) {
 				add[msgIdOf(m)] = entryOf(m)
 			}
 		}
@@ -338,11 +384,7 @@ func loadSlot(objectId, sid string, chat func() ([]map[string]any, error)) (seen
 	if f.Seen == nil {
 		f.Seen = seenSet{}
 	}
-	for id, e := range add {
-		if _, had := f.Seen[id]; !had {
-			f.Seen[id] = e
-		}
-	}
+	f.Seen.merge(add)
 	f.From = cur.Last
 	writeSeenFile(seenPath(objectId, sid), f)
 	return f.Seen, true, nil
@@ -434,7 +476,11 @@ func seedSeen(c *Client, sp *Space, objectId, sid string) error {
 		}
 	}
 	if n > 0 {
-		fmt.Fprintf(os.Stderr, "any-agents: this machine had not read this collab: %d earlier message(s) are not shown here — `any-agents collab show %s` prints them\n", n, globalLink(sp.Id, objectId))
+		show := "any-agents collab show " + globalLink(sp.Id, objectId)
+		if len(all) > showTail {
+			show += " -n " + strconv.Itoa(len(all))
+		}
+		fmt.Fprintf(os.Stderr, "any-agents: this machine had not read this collab: %d earlier message(s) are not shown here — `%s` prints them\n", n, show)
 	}
 	return nil
 }
@@ -492,4 +538,71 @@ func unseenBodies(c *Client, sp *Space, objectId string, seen seenSet, ids []str
 		}
 	}
 	return news, quiet, nil
+}
+
+// settleQuiet takes versions that moved over the same content into every
+// set on this machine that holds the message with that content: no
+// session hands it over, and no read fetches its body again.
+func settleQuiet(objectId string, quiet seenSet) {
+	if len(quiet) == 0 {
+		return
+	}
+	if unlock, ok := lockSeen(objectId); ok {
+		defer unlock()
+	}
+	for _, sid := range slots(objectId) {
+		p := seenPath(objectId, sid)
+		f, ok := readSeenFile(p)
+		if !ok {
+			continue
+		}
+		changed := false
+		for id, e := range quiet {
+			if cur, has := f.Seen[id]; has && cur.Body == e.Body && cur != e {
+				f.Seen[id] = e
+				changed = true
+			}
+		}
+		if changed {
+			writeSeenFile(p, f)
+		}
+	}
+}
+
+// sifted is what sift found.
+type sifted struct {
+	out  []map[string]any // news to hand over, in chat order
+	held seenSet          // news kept back
+	rest int              // ids not taken: unread, or past want
+}
+
+// sift reads the bodies of ids a page at a time until want messages are
+// news to hand over, the ids run out or until passes (after the first
+// page). Versions that moved over the same content are settled as each
+// page comes (settleQuiet) and taken into seen; hold keeps news back from
+// out.
+func sift(c func() *Client, sp *Space, objectId string, seen seenSet, ids []string, page, want int, until time.Time, hold func(map[string]any) bool) (sifted, error) {
+	r := sifted{held: seenSet{}}
+	for first := true; len(ids) > 0 && len(r.out) < want && (first || time.Now().Before(until)); first = false {
+		n := min(len(ids), page)
+		news, quiet, err := unseenBodies(c(), sp, objectId, seen, ids[:n])
+		if err != nil {
+			return r, err
+		}
+		ids = ids[n:]
+		settleQuiet(objectId, quiet)
+		seen.merge(quiet)
+		for _, m := range news {
+			switch {
+			case hold != nil && hold(m):
+				r.held[msgIdOf(m)] = entryOf(m)
+			case len(r.out) < want:
+				r.out = append(r.out, m)
+			default:
+				r.rest++
+			}
+		}
+	}
+	r.rest += len(ids)
+	return r, nil
 }

@@ -412,10 +412,12 @@ func TestWaitReactionDoesNotRead(t *testing.T) {
 		status:   func() string { return "in_progress" },
 		chatKick: make(chan string),
 	}
+	// an edited message: the version of modifiedAt is not the creation one
+	msg["_ver"] = map[string]any{"id": "v1", "text": "v3", "modifiedAt": "v3"}
 	c := cs.client(t)
 	inSession(t, "s1")
 	markSeen("obj", "s1", seenOf([]map[string]any{msg}))
-	kick(cs.chatKick, 300*time.Millisecond, `[{"versionId":"v","updated":[{"id":"m1","doc":{"id":"m1","modifiedAt":{"$date":"2026-12-03T10:00:00.000Z"}}}]}]`)
+	kick(cs.chatKick, 300*time.Millisecond, `[{"versionId":"v","updated":[{"id":"m1","doc":{"id":"m1","modifiedAt":{"$date":"2026-12-03T10:00:00.000Z"},"_ver":{"id":"v1","*":"v3","reactions":{"🦊":{"acc":"v9"}}}}}]}]`)
 	out, _, err := collabWait(c, &State{Identity: "other"}, waitSpace, "obj", 1500*time.Millisecond, false, nil)
 	if err != nil || len(out) != 0 {
 		t.Fatalf("wait = %v, %v; want a timeout", out, err)

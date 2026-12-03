@@ -126,7 +126,7 @@ func cmdCollab(args []string) {
 	case "show":
 		fs, pos := parseArgs("collab show", args[1:], func(fs *flag.FlagSet) {
 			spaceFlag(fs)
-			fs.Int("n", 50, "messages to print")
+			fs.Int("n", showTail, "messages to print")
 		})
 		if len(pos) < 1 {
 			fatal(fmt.Errorf("collab show <id>"))
@@ -512,22 +512,17 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 				ids = append(ids, x)
 			}
 		}
-		if len(ids) > waitPage {
-			more, ids = len(ids)-waitPage, ids[:waitPage]
-		}
 		if len(ids) > 0 {
-			news, quiet, err := unseenBodies(c, sp, id, seen, ids)
+			own := ownPostsOf(id, sid)
+			r, err := sift(func() *Client { return c }, sp, id, seen, ids, 200, waitPage, time.Now().Add(pollTimeout), func(m map[string]any) bool {
+				return own.wrote(m, st.Identity)
+			})
 			if err != nil {
 				fatal(err)
 			}
-			handed.merge(quiet)
-			own := ownPostsOf(id, sid)
-			for _, m := range news {
-				handed[msgIdOf(m)] = entryOf(m)
-				if !own.wrote(m, st.Identity) {
-					earlier = append(earlier, m)
-				}
-			}
+			handed.merge(r.held)
+			handed.merge(seenOf(r.out))
+			earlier, more = r.out, r.rest
 		}
 	} else {
 		// A collab this machine never read: everything before the tail
@@ -542,9 +537,11 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 	if len(earlier) > 0 {
 		fmt.Println("### Not seen yet, earlier in the chat")
 		printMessages(earlier, members, st.Identity)
-		if more > 0 {
-			fmt.Printf("(%d more earlier message(s) may be new: `collab show` again prints them)\n", more)
-		}
+	}
+	if more > 0 {
+		fmt.Printf("(%d earlier message(s) not read yet may be new: `collab show` again prints them)\n", more)
+	}
+	if len(earlier) > 0 || more > 0 {
 		fmt.Println("### Latest")
 	}
 	printMessages(msgs, members, st.Identity)
@@ -771,6 +768,13 @@ var streamHealthy = time.Minute
 // pollTimeout bounds one request of a wait.
 var pollTimeout = 15 * time.Second
 
+// showTail is how many of the latest messages `collab show` prints.
+const showTail = 50
+
+// countBudget bounds the bodies a count reads past the first page, in a
+// hook or a listing; what it settled stays settled for the next one.
+const countBudget = 2 * time.Second
+
 // serverDownError: the server stayed unavailable until the wait's timeout.
 type serverDownError struct{ last error }
 
@@ -903,10 +907,10 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		return err
 	}
 	// read takes the messages the session has not seen or that say
-	// something else since, oldest first, a page or so at a time. Its own
-	// messages and versions that moved over the same content are marked
-	// seen here, however many there are; what it returns is marked by the
-	// caller once printed (markHanded). A wake by anything else (a
+	// something else since, oldest first, a page or so at a time, reading
+	// on past the deadline only for its first page. Its own messages are
+	// marked seen here, however many there are; what it returns is marked
+	// by the caller once printed (markHanded). A wake by anything else (a
 	// reaction, a read mark) finds nothing.
 	read := func() ([]map[string]any, error) {
 		idx, err := chatIndex(req(), sp, id)
@@ -918,30 +922,18 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			return nil, nil
 		}
 		own := ownPostsOf(id, sid)
-		settled := seenSet{}
-		var out []map[string]any
-		for len(ids) > 0 && len(out) < waitPage {
-			n := min(len(ids), waitPage)
-			news, quiet, err := unseenBodies(req(), sp, id, seen, ids[:n])
-			if err != nil {
-				return nil, gone(err)
-			}
-			ids = ids[n:]
-			settled.merge(quiet)
-			for _, m := range news {
-				if all || !own.wrote(m, st.Identity) {
-					out = append(out, m)
-				} else {
-					settled[msgIdOf(m)] = entryOf(m)
-				}
-			}
+		r, err := sift(req, sp, id, seen, ids, waitPage, waitPage, deadline, func(m map[string]any) bool {
+			return !all && own.wrote(m, st.Identity)
+		})
+		if err != nil {
+			return nil, gone(err)
 		}
-		seen.merge(settled)
-		seen.merge(seenOf(out))
-		if len(settled) > 0 {
-			markSeen(id, sid, settled)
+		if len(r.held) > 0 {
+			seen.merge(r.held)
+			markSeen(id, sid, r.held)
 		}
-		return out, nil
+		seen.merge(seenOf(r.out))
+		return r.out, nil
 	}
 	// watch opens both streams before the first read, so a change after a
 	// read always wakes the next one.
@@ -974,8 +966,8 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		snapFor := func() time.Duration { return min(left(), snapshotCap) }
 		// The stream holds the whole chat: a message that syncs in late
 		// lands between messages already read, anywhere in it. Its frames
-		// carry ids and modifiedAt, enough to tell a new or edited message
-		// from a reaction or a read mark without a read.
+		// carry ids, modifiedAt and its version, enough to tell a new or
+		// edited message from a reaction or a read mark without a read.
 		chat, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/query/subscribe", Query{
 			ObjectId: id, Dataset: "chat_messages", Sort: []string{"_ver.id", "id"}, Projection: indexProjection,
 		}, bound())
@@ -986,6 +978,7 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		if _, err := chat.awaitSnapshot(snapFor()); err != nil {
 			return nil, "", gone(err)
 		}
+		chatIn := gatherChat(chat)
 		shut, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/objects/query/subscribe", Query{
 			Filter: map[string]any{"id": id, propPath(sp, "collab", "status"): map[string]any{"$in": []string{"done", "canceled"}}},
 			Sort:   []string{"id"},
@@ -1044,11 +1037,10 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			// A status frame wakes the read too: messages win over a close.
 			wake = true
 			select {
-			case f, ok := <-chat.frames:
-				if !ok {
-					return nil, "", ended(chat.err)
-				}
-				wake = chatWakes(f, seen)
+			case <-chatIn.ready:
+				wake = chatIn.wakes(seen)
+			case <-chatIn.done:
+				return nil, "", ended(chat.err)
 			case f, ok := <-shut.frames:
 				if !ok {
 					return nil, "", ended(shut.err)
@@ -1182,11 +1174,13 @@ func newMessageCount(c *Client, st *State, sp *Space, id, sid string, limit int)
 	if len(ids) == 0 {
 		return 0
 	}
-	news, _, err := unseenBodies(c, sp, id, seen, ids[:min(len(ids), 200)])
+	r, err := sift(func() *Client { return c }, sp, id, seen, ids, 200, limit, time.Now().Add(countBudget), func(m map[string]any) bool {
+		return own.wrote(m, st.Identity)
+	})
 	if err != nil {
 		return 0
 	}
-	return min(len(unseen(news, own, st.Identity)), limit)
+	return len(r.out)
 }
 
 func msgIdOf(m map[string]any) string {
@@ -1530,17 +1524,6 @@ func (o ownPosts) wrote(m map[string]any, identity string) bool {
 		}
 	}
 	return false
-}
-
-// unseen drops the messages the session wrote itself.
-func unseen(msgs []map[string]any, own ownPosts, identity string) []map[string]any {
-	var out []map[string]any
-	for _, m := range msgs {
-		if !own.wrote(m, identity) {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 // fileSafe keeps a session id usable as part of a file name.
