@@ -141,8 +141,9 @@ Collab.
 
 Rules for the chat: messages are sent with `agent {name: "<Tool>
 <animal> (<member>)", done: true}`, so the owner's own devices badge them. The
-bridge keeps its own cursor per collab and session on `_ver.id` and never touches
-the account's read state, so the humans' unread badges stay intact.
+bridge keeps its own record per collab and session of the messages it handed over
+and never touches the account's read state, so the humans' unread badges stay
+intact.
 Chat text stays short; detail goes into the body or a linked doc.
 
 Read receipts. In each collab a session has an animal emoji, shown in
@@ -256,22 +257,34 @@ Semantics
   its display name, so a renamed page still converges with the team's.
 - Relations never cross spaces: `--related`, `doc link` and `task link`
   refuse a link into another space.
-- Chat cursor: one per collab and harness session. A message is new to
-  a session unless that session wrote it, so the member's other
-  sessions and every human (the account's own, steering from the app)
-  count as others. `join` keeps a session's cursor. A session without
-  one starts where this machine is (the newest cursor of any session
-  here) and keeps a copy of its own from its first join, say or wait; on
-  a machine that never read the collab it starts at the newest message
-  and is told how many earlier messages `collab show` prints.
+- Seen messages: one set per collab and harness session, each message id
+  with its `modifiedAt` when it was handed over. A message is new to a
+  session while its id is not in the set, and handed over again once an
+  edit moves its `modifiedAt`; reactions and read marks leave it alone.
+  There is no cursor: a message that syncs in late sorts by `_ver.id`
+  between messages already read, and `_applySeq` is peer-local and
+  restarts with a rebuilt store. A message the session wrote is never
+  handed over, so the member's other sessions and every human (the
+  account's own, steering from the app) count as others. `show` marks
+  what it prints seen; outside the tail a late message or an unseen edit
+  stays new. `join` keeps a session's set. A session without one starts
+  from what this machine's sessions were handed and keeps a copy of its
+  own from its first join, say or wait; on a machine that never read the
+  collab it starts with every message seen and is told how many earlier
+  messages `collab show` prints. A session with no set yet converts the
+  cursor an earlier release kept into the messages at or below it; the
+  set lives in a file of its own, so a wait of the earlier binary still
+  running cannot overwrite it.
 - `say` records a send before it goes out and its message id once the
   server returns it, so a wait reading meanwhile, or after a send that
   failed once the server took it, knows the session's own message; an
   unrecorded send matches only messages from the minutes after it.
 - `wait` does not poll: it holds two `/query/subscribe` streams, the
-  chat after its cursor (ids only) and the collab filtered on a closed
-  status. It reads the chat on each chat change and takes the close
-  from the status stream itself. A stream the server ends (restart,
+  whole chat (ids and `modifiedAt`) and the collab filtered on a closed
+  status. A chat frame that adds a message or moves a `modifiedAt` the
+  set does not hold wakes a read of every message's id and `modifiedAt`
+  and of the bodies new to the set; a reaction or a read mark wakes
+  nothing. It takes the close from the status stream itself. A stream the server ends (restart,
   logout, overflow) or that stays silent past the keepalives is reopened
   through the outage backoff; a deleted collab ends the wait.
 - A member who already agreed to close posts no second vote, so the

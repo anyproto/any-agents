@@ -365,10 +365,15 @@ func quickClient(c *Client) *Client {
 
 // lockReceipts serializes receipt claims and moves in one collab on this
 // machine: a background wait and a show may hand over the same message
-// at once, and two toggles would cancel out. It gives up after
-// receiptBudget.
+// at once, and two toggles would cancel out.
 func lockReceipts(objectId string) (unlock func(), ok bool) {
-	p := filepath.Join(stateDir(), "collab", objectId+".receipt.lock")
+	return lockCollab(objectId, "receipt")
+}
+
+// lockCollab takes one of a collab's locks on this machine. It gives up
+// after receiptBudget.
+func lockCollab(objectId, what string) (unlock func(), ok bool) {
+	p := filepath.Join(stateDir(), "collab", objectId+"."+what+".lock")
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

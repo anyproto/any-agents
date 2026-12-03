@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,48 +42,174 @@ func capture(t *testing.T, stream **os.File, f func()) string {
 
 func nowStr() string { return strconv.FormatInt(time.Now().Unix(), 10) }
 
-// A session reads at its own pace; one without a cursor of its own
-// starts from the newest cursor on the machine.
-func TestCursorPerSession(t *testing.T) {
+// A session reads at its own pace; one without a set of its own gets
+// what the machine's sessions were handed.
+func TestSeenPerSession(t *testing.T) {
 	t.Setenv("ANY_AGENTS_HOME", t.TempDir())
-	if _, ok := loadCursor("obj", "s1"); ok {
-		t.Fatal("a cursor before anything was saved")
+	load := func(id, sid string) (seenSet, bool) {
+		t.Helper()
+		s, ok, err := loadSeen(nil, &Space{}, id, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, ok
 	}
-	saveCursor("obj", "", "v3")
-	if v, ok := loadCursor("obj", "s1"); !ok || v != "v3" {
-		t.Fatalf("s1 without a cursor = %q, %v; want the plain cursor v3", v, ok)
+	if _, ok := load("obj", "s1"); ok {
+		t.Fatal("a set before anything was saved")
 	}
-	saveCursor("obj", "s1", "v5")
-	saveCursor("obj", "s2", "v4")
-	if v, _ := loadCursor("obj", "s2"); v != "v4" {
-		t.Fatalf("s2 = %q, want its own v4", v)
+	markSeen("obj", "", seenSet{"m1": ""})
+	if s, ok := load("obj", "s1"); !ok || !reflect.DeepEqual(s, seenSet{"m1": ""}) {
+		t.Fatalf("s1 without a set = %v, %v; want the plain set", s, ok)
 	}
-	if v, _ := loadCursor("obj", "s3"); v != "v5" {
-		t.Fatalf("a new session = %q, want the newest on the machine, v5", v)
+	markSeen("obj", "s1", seenSet{"m2": ""})
+	markSeen("obj", "s2", seenSet{"m3": ""})
+	if s, _ := load("obj", "s2"); !reflect.DeepEqual(s, seenSet{"m3": ""}) {
+		t.Fatalf("s2 = %v, want its own", s)
 	}
-	if v, _ := loadCursor("obj", ""); v != "v5" {
-		t.Fatalf("a call outside a session = %q, want v5", v)
+	all := seenSet{"m1": "", "m2": "", "m3": ""}
+	if s, _ := load("obj", "s3"); !reflect.DeepEqual(s, all) {
+		t.Fatalf("a new session = %v, want everything the machine was handed", s)
 	}
-	saveCursor("obj", "s1", "")
-	if v, ok := loadCursor("obj", "s1"); !ok || v != "" {
-		t.Fatalf("an empty cursor = %q, %v; want \"\", true", v, ok)
+	if s, _ := load("obj", ""); !reflect.DeepEqual(s, all) {
+		t.Fatalf("a call outside a session = %v, want everything", s)
 	}
-	if _, ok := loadCursor("other", "s1"); ok {
-		t.Fatal("another collab's cursor leaks")
+	markSeen("obj", "s4", seenSet{})
+	if s, ok := load("obj", "s4"); !ok || len(s) != 0 {
+		t.Fatalf("an empty set = %v, %v; want empty and found", s, ok)
+	}
+	if _, ok := load("other", "s1"); ok {
+		t.Fatal("another collab's set leaks")
 	}
 }
 
-// A session that takes part copies where the machine is, so another
-// session's later reads do not move it.
-func TestEnsureCursorCopiesOnce(t *testing.T) {
+// A session that takes part copies what the machine was handed, so
+// another session's later reads do not change it.
+func TestEnsureSeenCopiesOnce(t *testing.T) {
 	t.Setenv("ANY_AGENTS_HOME", t.TempDir())
-	saveCursor("obj", "s1", "v5")
-	if err := ensureCursor(nil, &State{}, &Space{}, "obj", "s2"); err != nil {
+	markSeen("obj", "s1", seenSet{"m1": ""})
+	if err := ensureSeen(nil, &Space{}, "obj", "s2"); err != nil {
 		t.Fatal(err)
 	}
-	saveCursor("obj", "s1", "v9")
-	if v, _ := loadCursor("obj", "s2"); v != "v5" {
-		t.Fatalf("s2 = %q after s1 read on, want its copy v5", v)
+	markSeen("obj", "s1", seenSet{"m2": ""})
+	if s, _, _ := loadSeen(nil, &Space{}, "obj", "s2"); !reflect.DeepEqual(s, seenSet{"m1": ""}) {
+		t.Fatalf("s2 = %v after s1 read on, want its copy", s)
+	}
+}
+
+// A cursor of an earlier release becomes every message at or below it,
+// once: an edit after it stays new, and the set is what counts from then
+// on, whatever a wait of the earlier binary still writes to the cursor.
+func TestLegacyCursorBecomesSet(t *testing.T) {
+	edited := chatMsg("m2", "v2", "edited after the cursor")
+	edited["_ver"] = map[string]any{"id": "v2", "text": "v4"}
+	c := chatServer(t, []map[string]any{chatMsg("m1", "v1", "a"), edited, chatMsg("m3", "v3", "b"), chatMsg("m5", "v5", "c")})
+	write := func(sid, body string) {
+		p := cursorPath("obj", sid)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("s1", `{"last":"v3"}`)
+	s, ok, err := loadSeen(c, &Space{Id: "sp"}, "obj", "s1")
+	if err != nil || !ok || !reflect.DeepEqual(s, seenSet{"m1": "", "m3": ""}) {
+		t.Fatalf("converted = %v, %v, %v; want m1 and m3", s, ok, err)
+	}
+	if f, ok := readSeenFile(seenPath("obj", "s1")); !ok || !reflect.DeepEqual(f, s) {
+		t.Fatalf("set after the conversion = %v, %v; want it saved", f, ok)
+	}
+	write("s1", `{"last":"v5"}`) // a wait of the earlier binary moves its cursor
+	if s, _, _ := loadSeen(c, &Space{Id: "sp"}, "obj", "s1"); !reflect.DeepEqual(s, seenSet{"m1": "", "m3": ""}) {
+		t.Fatalf("after an old cursor write = %v, want the set unchanged", s)
+	}
+	write("s2", `{"last":""}`)
+	if s, ok, err := loadSeen(nil, &Space{}, "obj", "s2"); err != nil || !ok || len(s) != 0 {
+		t.Fatalf("an empty cursor = %v, %v, %v; want an empty set without a read", s, ok, err)
+	}
+	// a new session starts from every slot on the machine, converted ones
+	// included
+	if s, _, _ := loadSeen(c, &Space{Id: "sp"}, "obj", "s3"); !reflect.DeepEqual(s, seenSet{"m1": "", "m3": ""}) {
+		t.Fatalf("a new session = %v, want the machine's sets together", s)
+	}
+}
+
+// modifiedAt counts as one instant however it is written, and sets
+// handed by different sessions keep the later one.
+func TestModifiedAtNormalized(t *testing.T) {
+	at := func(v any) map[string]any { return map[string]any{"modifiedAt": v} }
+	iso := modOf(at(map[string]any{"$date": "2026-12-03T10:00:05.000Z"}))
+	if ms := modOf(at(map[string]any{"$date": float64(1796292005000)})); ms != iso {
+		t.Fatalf("millis %q != iso %q", ms, iso)
+	}
+	if sec := modOf(at(float64(1796292005))); sec != iso {
+		t.Fatalf("seconds %q != iso %q", sec, iso)
+	}
+	if modOf(map[string]any{}) != "" {
+		t.Fatal("no modifiedAt is not empty")
+	}
+	s := seenSet{"m1": "2000", "m2": "1000"}
+	s.mergeNewest(seenSet{"m1": "999", "m2": "1500", "m3": "1"})
+	if !reflect.DeepEqual(s, seenSet{"m1": "2000", "m2": "1500", "m3": "1"}) {
+		t.Fatalf("mergeNewest = %v", s)
+	}
+}
+
+// A chat frame wakes the read only for a message that entered the chat
+// or one whose modifiedAt moved; a reaction or a read mark does not.
+func TestChatWakes(t *testing.T) {
+	seen := seenSet{"m1": "1000"}
+	frame := func(event, data string) sseFrame { return sseFrame{event: event, data: []byte(data)} }
+	for _, c := range []struct {
+		name string
+		f    sseFrame
+		want bool
+	}{
+		{"reaction", frame("changes", `[{"updated":[{"doc":{"id":"m1","modifiedAt":{"$date":1000}}}]}]`), false},
+		{"read mark on an old message", frame("changes", `[{"updated":[{"doc":{"id":"m1","modifiedAt":{"$date":1000}}}]},{"removed":["x"]}]`), false},
+		{"edit", frame("changes", `[{"updated":[{"doc":{"id":"m1","modifiedAt":{"$date":2000}}}]}]`), true},
+		{"unseen message updated", frame("changes", `[{"updated":[{"doc":{"id":"m9"}}]}]`), true},
+		{"new message", frame("changes", `[{"added":[{"doc":{"id":"m2"}}]}]`), true},
+		{"unreadable", frame("changes", `{`), true},
+		{"snapshot", frame("snapshot", `{"records":[]}`), true},
+	} {
+		if got := chatWakes(c.f, seen); got != c.want {
+			t.Errorf("%s: wakes = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A message that syncs in after newer ones sorts between messages the
+// session already read; the wait still hands it over.
+func TestWaitHandsOverLateMessage(t *testing.T) {
+	c := chatServer(t, []map[string]any{chatMsg("m1", "v1", "read"), chatMsg("m2", "v2", "late"), chatMsg("m3", "v3", "read too")})
+	inSession(t, "s1")
+	markSeen("obj", "s1", seenSet{"m1": "", "m3": ""})
+	out, _, err := collabWait(c, &State{Identity: "other"}, &Space{Id: "sp"}, "obj", 2*time.Second, false, nil)
+	if err != nil || len(out) != 1 || out[0]["text"] != "late" {
+		t.Fatalf("wait = %v, %v; want the late message", out, err)
+	}
+	if n := newMessageCount(c, &State{Identity: "other"}, &Space{Id: "sp"}, "obj", "s1", 10); n != 0 {
+		t.Fatalf("%d new after the wait, want 0", n)
+	}
+}
+
+// An edit is handed over again; a reaction or a read mark, which leave
+// modifiedAt alone, is not.
+func TestWaitHandsOverEditNotReaction(t *testing.T) {
+	msg := chatMsg("m1", "v1", "fixed text")
+	msg["modifiedAt"] = map[string]any{"$date": "2026-12-03T10:00:05.000Z"}
+	msg["reactions"] = map[string]any{"🦊": map[string]any{"someone": true}}
+	c := chatServer(t, []map[string]any{msg})
+	inSession(t, "s1")
+	st := &State{Identity: "other"}
+	markSeen("obj", "s1", seenSet{"m1": modOf(map[string]any{"modifiedAt": map[string]any{"$date": "2026-12-03T10:00:00.000Z"}})})
+	out, _, err := collabWait(c, st, &Space{Id: "sp"}, "obj", 2*time.Second, false, nil)
+	if err != nil || len(out) != 1 || out[0]["text"] != "fixed text" {
+		t.Fatalf("wait = %v, %v; want the edited message", out, err)
+	}
+	out, _, err = collabWait(c, st, &Space{Id: "sp"}, "obj", time.Second, false, nil)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("second wait = %v, %v; want a timeout", out, err)
 	}
 }
 
@@ -150,7 +278,7 @@ func TestWaitWakesOnSiblingSession(t *testing.T) {
 	recordPosted("obj", "s2", "m2")
 	for sid, want := range map[string]string{"s1": "answer from s2", "s2": "request from s1"} {
 		inSession(t, sid)
-		saveCursor("obj", sid, "")
+		markSeen("obj", sid, seenSet{})
 		out, closed, err := collabWait(c, &State{Identity: "me"}, &Space{Id: "sp"}, "obj", 5*time.Second, false, nil)
 		if err != nil || closed != "" || len(out) != 1 || out[0]["text"] != want {
 			t.Errorf("%s: wait = %v, %q, %v; want only %q", sid, out, closed, err, want)
@@ -160,23 +288,23 @@ func TestWaitWakesOnSiblingSession(t *testing.T) {
 
 // A session's own message does not wake its wait, whether its id is
 // recorded or the send is still in flight, and the wait that skipped it
-// leaves the sibling's cursor where it was.
+// leaves the sibling's set as it was.
 func TestWaitSkipsOwnMessage(t *testing.T) {
 	c := chatServer(t, []map[string]any{chatMsg("m1", "v1", "my own"), chatMsg("m2", "v2", "in flight")})
 	recordPosted("obj", "s1", "m1")
 	recordPosted("obj", "s1", textKey("in flight"), nowStr())
 	inSession(t, "s1")
-	saveCursor("obj", "s1", "")
-	saveCursor("obj", "s2", "")
+	markSeen("obj", "s1", seenSet{})
+	markSeen("obj", "s2", seenSet{})
 	out, _, err := collabWait(c, &State{Identity: "me"}, &Space{Id: "sp"}, "obj", 2*time.Second, false, nil)
 	if err != nil || len(out) != 0 {
 		t.Fatalf("wait on own messages = %v, %v; want a timeout", out, err)
 	}
-	if v, _ := loadCursor("obj", "s2"); v != "" {
-		t.Fatalf("s1's wait moved s2's cursor to %q", v)
+	if s, _, _ := loadSeen(nil, &Space{}, "obj", "s2"); len(s) != 0 {
+		t.Fatalf("s1's wait changed s2's set to %v", s)
 	}
-	if v, _ := loadCursor("obj", "s1"); v != "v2" {
-		t.Fatalf("s1's cursor = %q, want v2", v)
+	if s, _, _ := loadSeen(nil, &Space{}, "obj", "s1"); !reflect.DeepEqual(s, seenSet{"m1": "", "m2": ""}) {
+		t.Fatalf("s1's set = %v, want its own two messages", s)
 	}
 	st := &State{Identity: "me"}
 	if n := newMessageCount(c, st, &Space{Id: "sp"}, "obj", "s2", 10); n != 2 {
@@ -187,17 +315,17 @@ func TestWaitSkipsOwnMessage(t *testing.T) {
 	}
 }
 
-// A machine that never read the collab starts at its newest message and
+// A machine that never read the collab starts with every message seen and
 // says how many it skipped.
-func TestSeedCursorNamesSkipped(t *testing.T) {
+func TestSeedSeenNamesSkipped(t *testing.T) {
 	c := chatServer(t, []map[string]any{chatMsg("m1", "v1", "a"), chatMsg("m2", "v2", "b")})
 	errOut := capture(t, &os.Stderr, func() {
-		if err := seedCursor(c, &State{Identity: "me"}, &Space{Id: "sp"}, "obj", "s1"); err != nil {
+		if err := seedSeen(c, &Space{Id: "sp"}, "obj", "s1"); err != nil {
 			t.Error(err)
 		}
 	})
-	if v, _ := loadCursor("obj", "s1"); v != "v2" {
-		t.Fatalf("seeded cursor = %q, want v2", v)
+	if s, _, _ := loadSeen(nil, &Space{}, "obj", "s1"); !reflect.DeepEqual(s, seenSet{"m1": "", "m2": ""}) {
+		t.Fatalf("seeded set = %v, want both messages", s)
 	}
 	if !strings.Contains(errOut, "2 earlier message(s)") {
 		t.Fatalf("seed notice = %q", errOut)
@@ -241,5 +369,65 @@ func TestPrintMessagesTagsSigner(t *testing.T) {
 	})
 	if !strings.Contains(out, "alice ["+lookalike+"]: me too") {
 		t.Errorf("a lookalike short id is not printed in full:\n%s", out)
+	}
+}
+
+// shownServer serves a chat the way any does for the reads show, wait and
+// the counts make: the tail (a limit, newest first), ids by $in, and the
+// whole chat.
+func shownServer(t *testing.T, msgs []map[string]any) *Client {
+	return newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/query") || strings.Contains(r.URL.Path, "/objects/") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		var q Query
+		_ = json.NewDecoder(r.Body).Decode(&q)
+		out := msgs
+		if in, ok := q.Filter["id"].(map[string]any); ok {
+			want := map[string]bool{}
+			for _, id := range in["$in"].([]any) {
+				want[id.(string)] = true
+			}
+			out = nil
+			for _, m := range msgs {
+				if want[msgIdOf(m)] {
+					out = append(out, m)
+				}
+			}
+		}
+		if q.Limit > 0 {
+			out = nil
+			for i := len(msgs) - 1; i >= 0 && len(out) < q.Limit; i-- {
+				out = append(out, msgs[i])
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"records": out})
+	})
+}
+
+// show marks what it printed. Outside the tail, a message the session was
+// not handed and an edit it has not seen stay new; on a machine that
+// never read the collab, everything before the tail counts as seen.
+func TestShowKeepsWhatItDidNotPrint(t *testing.T) {
+	at := func(d string) map[string]any { return map[string]any{"$date": d} }
+	edited := chatMsg("m1", "v1", "edited")
+	edited["modifiedAt"] = at("2026-12-03T10:00:09.000Z")
+	c := shownServer(t, []map[string]any{edited, chatMsg("m2", "v2", "late"), chatMsg("m3", "v3", "newest")})
+	st := &State{Identity: "other"}
+	sp := &Space{Id: "sp"}
+	inSession(t, "s1")
+	markSeen("obj", "s1", seenSet{"m1": modOf(map[string]any{"modifiedAt": at("2026-12-03T10:00:00.000Z")})})
+	out := capture(t, &os.Stdout, func() { collabShow(c, st, sp, "obj", 1) })
+	if !strings.Contains(out, "newest") || strings.Contains(out, "late") {
+		t.Fatalf("show printed %q; want only the newest message", out)
+	}
+	if n := newMessageCount(c, st, sp, "obj", "s1", 10); n != 2 {
+		t.Fatalf("%d new after the show, want 2: the edit and the late message", n)
+	}
+	inSession(t, "s9")
+	_ = capture(t, &os.Stdout, func() { collabShow(c, st, sp, "fresh", 1) })
+	if n := newMessageCount(c, st, sp, "fresh", "s9", 10); n != 0 {
+		t.Fatalf("%d new after a first show, want 0", n)
 	}
 }

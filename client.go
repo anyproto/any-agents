@@ -461,6 +461,14 @@ func (c *Client) QueryRecords(space, objectId, dataset string, filter map[string
 	return out.Records, err
 }
 
+// QueryWhole runs q as one request. Without a limit it returns every
+// match, so no page can shift under a write between pages.
+func (c *Client) QueryWhole(space string, q Query) ([]map[string]any, error) {
+	var out queryResult
+	err := c.do("POST", "/v1/spaces/"+seg(space)+"/query", q, &out)
+	return out.Records, err
+}
+
 func (c *Client) QueryRecordsAll(space, objectId, dataset string, filter map[string]any, sort []string) ([]map[string]any, error) {
 	const page = 500
 	q := Query{ObjectId: objectId, Dataset: dataset, Filter: filter, Sort: sort, Limit: page}

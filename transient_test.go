@@ -137,7 +137,7 @@ func TestWaitLastAttemptRuns(t *testing.T) {
 	}
 }
 
-// No cursor yet and the server down at the start: no empty cursor is
+// No seen set yet and the server down at the start: no empty set is
 // recorded, so the backlog does not wake the agent after the restart.
 func TestWaitNoCursorWhileDown(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +148,7 @@ func TestWaitNoCursorWhileDown(t *testing.T) {
 	maxOutage = time.Second
 	defer func() { maxOutage = old }()
 	_, _, _ = collabWait(c, &State{}, &Space{Id: "sp"}, "obj-nocursor", time.Hour, false, nil)
-	if _, ok := loadCursor("obj-nocursor", currentSessionId()); ok {
-		t.Fatal("a cursor was saved while the server was down")
+	if _, ok := readSeenFile(seenPath("obj-nocursor", currentSessionId())); ok {
+		t.Fatal("a seen set was saved while the server was down")
 	}
 }
