@@ -773,7 +773,7 @@ const showTail = 50
 
 // countBudget bounds the bodies a count reads past the first page, in a
 // hook or a listing; what it settled stays settled for the next one.
-const countBudget = 2 * time.Second
+var countBudget = 2 * time.Second
 
 // serverDownError: the server stayed unavailable until the wait's timeout.
 type serverDownError struct{ last error }
@@ -1179,6 +1179,11 @@ func newMessageCount(c *Client, st *State, sp *Space, id, sid string, limit int)
 	})
 	if err != nil {
 		return 0
+	}
+	// Bodies left unread past the budget may hide a reply: they count as
+	// one, so a Stop hook still sends the agent to read them.
+	if len(r.out) == 0 && r.rest > 0 {
+		return 1
 	}
 	return len(r.out)
 }
