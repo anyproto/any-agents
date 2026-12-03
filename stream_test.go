@@ -370,8 +370,8 @@ func TestResolveCollabFullId(t *testing.T) {
 	}
 }
 
-// A stream the server ends right after its snapshot is reopened ever
-// more slowly.
+// A stream the server ends soon after it opens, a change or not, is
+// reopened ever more slowly.
 func TestWaitBacksOffStreamEnds(t *testing.T) {
 	old := retryBase
 	retryBase = 50 * time.Millisecond
@@ -383,7 +383,7 @@ func TestWaitBacksOffStreamEnds(t *testing.T) {
 			serveStream(w, r, "[]", nil)
 		case strings.HasSuffix(p, "/query/subscribe"):
 			opens.Add(1)
-			sse(w, openFrames, "event: closed\ndata: {\"reason\":\"sdk_closed\"}\n\n")
+			sse(w, openFrames, "event: changes\ndata: "+chatChange+"\n\n", "event: closed\ndata: {\"reason\":\"drifted\"}\n\n")
 		case strings.HasSuffix(p, "/query"):
 			_, _ = w.Write([]byte(`{"records":[]}`))
 		default:
@@ -525,34 +525,102 @@ func TestWaitChatStreamFollowsCursor(t *testing.T) {
 	}
 }
 
-// A collab deleted while waited on ends the wait as deleted, whichever
-// frame wakes the read first.
-func TestWaitDeletedOnRead(t *testing.T) {
-	var gone atomic.Bool
-	cs := &collabServer{status: func() string { return "in_progress" }, chatKick: make(chan string)}
-	inner := cs.client(t)
+// A collab gone while waited on ends the wait, whichever frame wakes the
+// read first. The read answers 404 either way; the row's 410 means
+// deleted, its 404 a wrong --space.
+func TestWaitGoneOnRead(t *testing.T) {
+	for _, tc := range []struct{ status, code, want string }{
+		{"410", "object.deleted", "was deleted"},
+		{"404", "object.not_found", "is not in"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var gone atomic.Bool
+			cs := &collabServer{status: func() string { return "in_progress" }, chatKick: make(chan string)}
+			inner := cs.client(t)
+			c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case gone.Load() && strings.HasSuffix(r.URL.Path, "/query"):
+					w.WriteHeader(404)
+					_, _ = w.Write([]byte(`{"error":{"code":"object.not_found","message":"unknown or deleted"}}`))
+					return
+				case gone.Load() && strings.HasSuffix(r.URL.Path, "/objects/obj"):
+					code, _ := strconv.Atoi(tc.status)
+					w.WriteHeader(code)
+					_, _ = w.Write([]byte(`{"error":{"code":"` + tc.code + `","message":"no"}}`))
+					return
+				}
+				proxy(w, r, inner)
+			})
+			cs.msgs = func() []map[string]any { return nil }
+			inSession(t, "s1")
+			saveCursor("obj", "s1", "")
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				gone.Store(true)
+				select {
+				case cs.chatKick <- chatChange:
+				case <-time.After(10 * time.Second):
+				}
+			}()
+			_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// Streams that open while every read fails are still an outage: the wait
+// reports the server down, not a timeout.
+func TestWaitReadOutageWithLiveStreams(t *testing.T) {
+	old := maxOutage
+	maxOutage = 2 * time.Second
+	defer func() { maxOutage = old }()
+	oldBase := retryBase
+	retryBase = 100 * time.Millisecond
+	defer func() { retryBase = oldBase }()
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if gone.Load() && strings.HasSuffix(r.URL.Path, "/query") {
-			w.WriteHeader(404)
-			_, _ = w.Write([]byte(`{"error":{"code":"object.not_found","message":"no"}}`))
-			return
+		switch p := r.URL.Path; {
+		case strings.HasSuffix(p, "/subscribe"):
+			serveStream(w, r, "[]", nil)
+		case strings.HasSuffix(p, "/query"):
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{"error":{"code":"server.unavailable","message":"x"}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
 		}
-		proxy(w, r, inner)
 	})
-	cs.msgs = func() []map[string]any { return nil }
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		gone.Store(true)
-		select {
-		case cs.chatKick <- chatChange:
-		case <-time.After(10 * time.Second):
+	_, _, err := collabWait(c, &State{}, waitSpace, "obj", time.Minute, false, nil)
+	var down *serverDownError
+	if !errors.As(err, &down) {
+		t.Fatalf("want serverDownError, got %v", err)
+	}
+}
+
+// A short id ambiguous in one collab space is still found in another.
+func TestResolveCollabAmbiguousMovesOn(t *testing.T) {
+	const full = "bafyreiab3xqdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/spaces/a/") {
+			w.WriteHeader(409)
+			_, _ = w.Write([]byte(`{"error":{"code":"object.ambiguous_id","message":"two"}}`))
+			return
 		}
-	}()
-	_, _, err := collabWait(c, &State{Identity: "me"}, waitSpace, "obj", time.Minute, false, nil)
-	if err == nil || !strings.Contains(err.Error(), "was deleted") {
-		t.Fatalf("want a deleted-collab error, got %v", err)
+		_ = json.NewEncoder(w).Encode(map[string]any{"record": map[string]any{"id": full}})
+	})
+	st := &State{Spaces: map[string]*Space{
+		"a": {Id: "a", Name: "A", Kind: kindCollab, SetupVersion: setupVersion},
+		"b": {Id: "b", Name: "B", Kind: kindCollab, SetupVersion: setupVersion},
+	}}
+	sp, id, err := resolveCollab(c, st, "ab3xqd", "", false)
+	if err != nil || sp.Id != "b" || id != full {
+		t.Fatalf("= %v, %q, %v; want the collab in B", sp, id, err)
+	}
+	delete(st.Spaces, "b")
+	if _, _, err := resolveCollab(c, st, "ab3xqd", "", false); !isCode(err, "object.ambiguous_id") {
+		t.Fatalf("only A: %v; want the ambiguity", err)
 	}
 }
 

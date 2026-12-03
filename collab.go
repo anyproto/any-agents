@@ -54,6 +54,9 @@ func resolveCollab(c *Client, st *State, ref, spaceFlag string, lazy bool) (*Spa
 		}
 		return in(sp)
 	}
+	// A server that is away is the answer; a short id ambiguous in one
+	// space may still be unique in another.
+	var ambiguous error
 	for _, sp := range st.collabs() {
 		row, err := c.GetObject(sp.Id, id)
 		if err == nil {
@@ -63,11 +66,15 @@ func resolveCollab(c *Client, st *State, ref, spaceFlag string, lazy bool) (*Spa
 			}
 			return sp, id, nil
 		}
-		// Only "not in this space" moves on: a server that is away or an
-		// ambiguous short id is the answer.
-		if transient(err) || isCode(err, "object.ambiguous_id") {
+		if transient(err) {
 			return nil, "", err
 		}
+		if isCode(err, "object.ambiguous_id") && ambiguous == nil {
+			ambiguous = err
+		}
+	}
+	if ambiguous != nil {
+		return nil, "", ambiguous
 	}
 	return nil, "", fmt.Errorf("collab %s not found in any collab space (pass its link or --space)", ref)
 }
@@ -528,7 +535,7 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 // this one are still unseen, and wait skips the session's own messages.
 // A first word on a machine that never read the collab starts the
 // cursor here, so a reply that lands before the wait starts is caught.
-// The send is recorded before it goes out, so a wait polling meanwhile
+// The send is recorded before it goes out, so a wait reading meanwhile
 // (or after a send that failed once the server took it) knows it.
 func collabSay(c *Client, st *State, sp *Space, id, text string) error {
 	sid := currentSessionId()
@@ -803,17 +810,32 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 	// otherwise hold it for the 90s client timeout.
 	bound := func() time.Duration { return min(pollTimeout, left()) }
 	req := func() *Client { return boundedClient(c, bound()) }
+	// gone names a collab the server no longer has. Dataset routes answer
+	// 404 for a deleted object and an unknown one alike; the object's own
+	// row tells them apart (410 deleted, 404 not in this space).
+	gone := func(err error) error {
+		if !isCode(err, "object.not_found") {
+			return err
+		}
+		_, gerr := req().GetObject(sp.Id, id)
+		switch {
+		case isCode(gerr, "object.deleted"):
+			return errObjectDeleted
+		case isCode(gerr, "object.not_found"):
+			return fmt.Errorf("collab %s is not in %s", globalLink(sp.Id, id), sp.Name)
+		case gerr != nil:
+			return gerr
+		}
+		return err
+	}
 	// read takes the messages after the cursor and moves the cursor past
 	// them, until one to report turns up or the chat is read out.
 	read := func() ([]map[string]any, error) {
 		for {
 			prev := cursor
 			msgs, err := chatSince(req(), sp, id, cursor, 50)
-			if isCode(err, "object.not_found") {
-				return nil, errObjectDeleted
-			}
 			if err != nil {
-				return nil, err
+				return nil, gone(err)
 			}
 			out := msgs
 			if !all {
@@ -871,11 +893,8 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 				ObjectId: id, Dataset: "chat_messages", Filter: sinceFilter(cursor), Sort: []string{"_ver.id", "id"},
 				Projection: map[string]any{"id": 1},
 			}, bound())
-			if isCode(err, "object.not_found") {
-				return nil, errObjectDeleted
-			}
 			if err != nil {
-				return nil, err
+				return nil, gone(err)
 			}
 			if _, err := s.awaitSnapshot(snapFor()); err != nil {
 				s.Close()
@@ -915,11 +934,10 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			if st.Identity != "" && acc.Id != st.Identity {
 				return nil, "", fmt.Errorf("the server now runs another account (%s, expected %s); not resuming", shortId(acc.Id), shortId(st.Identity))
 			}
-			downSince = time.Time{}
 		}
-		// The backoff resets only once the streams prove healthy: a server
-		// that ends every stream right after its snapshot is reopened ever
-		// more slowly, not every 2s.
+		// The backoff resets only once the streams stayed up streamHealthy:
+		// a server that ends every stream soon after it opens, frames or
+		// not, is reopened ever more slowly, not every 2s.
 		live := time.Now()
 		ended := func(err error) error {
 			if time.Since(live) >= streamHealthy {
@@ -931,8 +949,14 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		defer timer.Stop()
 		for {
 			out, err := read()
-			if err != nil || len(out) > 0 {
-				return out, "", err
+			if err != nil {
+				return nil, "", err
+			}
+			// The outage ends with a read that went through: streams that
+			// open while reads fail are still an outage.
+			downSince = time.Time{}
+			if len(out) > 0 {
+				return out, "", nil
 			}
 			if closedAs != "" {
 				return nil, closedAs, nil
@@ -954,12 +978,10 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 				if !ok {
 					return nil, "", ended(chat.err)
 				}
-				delay = retryBase
 			case f, ok := <-shut.frames:
 				if !ok {
 					return nil, "", ended(shut.err)
 				}
-				delay = retryBase
 				if closedAs, err = closedIn(f, sp, closedAs); err != nil {
 					return nil, "", err
 				}
