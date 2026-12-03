@@ -258,33 +258,38 @@ Semantics
 - Relations never cross spaces: `--related`, `doc link` and `task link`
   refuse a link into another space.
 - Seen messages: one set per collab and harness session, each message id
-  with its `modifiedAt` when it was handed over. A message is new to a
-  session while its id is not in the set, and handed over again once an
-  edit moves its `modifiedAt`; reactions and read marks leave it alone.
-  There is no cursor: a message that syncs in late sorts by `_ver.id`
-  between messages already read, and `_applySeq` is peer-local and
-  restarts with a rebuilt store. A message the session wrote is never
-  handed over, so the member's other sessions and every human (the
-  account's own, steering from the app) count as others. `show` marks
-  what it prints seen; outside the tail a late message or an unseen edit
-  stays new. `join` keeps a session's set. A session without one starts
-  from what this machine's sessions were handed and keeps a copy of its
-  own from its first join, say or wait; on a machine that never read the
-  collab it starts with every message seen and is told how many earlier
-  messages `collab show` prints. A session with no set yet converts the
-  cursor an earlier release kept into the messages at or below it; the
-  set lives in a file of its own, so a wait of the earlier binary still
-  running cannot overwrite it.
+  with how it was handed over: the version of its `modifiedAt` and a key
+  of its text and attachments. A message is new to a session while its
+  id is not in the set. A message that syncs in late sorts by `_ver.id`
+  between messages already read, so membership, not a position in the
+  chat, tells what is new; `_applySeq` is peer-local and restarts with a
+  rebuilt store. An edit moves the version of `modifiedAt`, two edits in
+  one second included, and the message is handed over again; reactions
+  and read marks move nothing, and a version that moves over the same
+  content (a store rebuilt from the network) is taken in silently. A
+  message the session wrote is never handed over, so the member's other
+  sessions and every human (the account's own, steering from the app)
+  count as others. `wait` marks what it hands over once it is printed.
+  `show` prints, above its tail, what the session has not seen outside
+  it (a late message, an edit, more than the tail holds; a page at most)
+  and marks all it printed. `join` keeps a session's set. A session
+  without one starts from what this machine's sessions were handed and
+  keeps a copy of its own from its first join, say or wait; on a machine
+  that never read the collab it starts with every message seen and is
+  told how many earlier messages `collab show` prints. The cursor an
+  earlier release kept is taken in as the messages at or below it, again
+  whenever a wait of that binary still running moves it; the set lives
+  in a file of its own, so that wait never overwrites it.
 - `say` records a send before it goes out and its message id once the
   server returns it, so a wait reading meanwhile, or after a send that
   failed once the server took it, knows the session's own message; an
   unrecorded send matches only messages from the minutes after it.
 - `wait` does not poll: it holds two `/query/subscribe` streams, the
-  whole chat (ids and `modifiedAt`) and the collab filtered on a closed
-  status. A chat frame that adds a message or moves a `modifiedAt` the
-  set does not hold wakes a read of every message's id and `modifiedAt`
-  and of the bodies new to the set; a reaction or a read mark wakes
-  nothing. It takes the close from the status stream itself. A stream the server ends (restart,
+  whole chat (ids, `modifiedAt` and its version) and the collab filtered
+  on a closed status. A chat frame that adds a message or moves a
+  `modifiedAt` or its version wakes a read of every message's id,
+  `modifiedAt` and version, and of the bodies that may be new; a
+  reaction or a read mark wakes nothing. It takes the close from the status stream itself. A stream the server ends (restart,
   logout, overflow) or that stays silent past the keepalives is reopened
   through the outage backoff; a deleted collab ends the wait.
 - A member who already agreed to close posts no second vote, so the
