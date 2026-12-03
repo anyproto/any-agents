@@ -266,6 +266,7 @@ func cmdCollab(args []string) {
 				markRead(c, st, sp, id, row, msgs)
 			}
 			printMessages(msgs, memberIndex(c, sp), st.Identity)
+			markHanded(id, currentSessionId(), msgs)
 		}
 	default:
 		fatal(fmt.Errorf("unknown collab command %q", args[0]))
@@ -479,33 +480,85 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 	if err != nil {
 		fatal(err)
 	}
-	if !found {
-		// A collab this machine never read: everything before the tail
-		// counts as seen, as the tail does. The index is read first, so a
-		// message that lands between the two reads and is not printed stays
-		// new.
-		idx, err := chatIndex(c, sp, id)
-		if err != nil {
-			fatal(err)
-		}
-		seen = seenOf(idx)
+	// Read before the tail: a message that lands between the two reads
+	// and is not printed stays new.
+	var idx, whole []map[string]any
+	if found {
+		idx, err = chatIndex(c, sp, id)
+	} else {
+		whole, err = chatAll(c, sp, id)
+	}
+	if err != nil {
+		fatal(err)
 	}
 	msgs, err := chatTail(c, sp, id, n)
 	if err != nil {
 		fatal(err)
+	}
+	handed := seenSet{}
+	var earlier []map[string]any
+	more := 0
+	if found {
+		// What the session has not seen outside the tail (a message that
+		// synced in late, an edit, more than the tail holds) prints above
+		// it, a page at most.
+		inTail := map[string]bool{}
+		for _, m := range msgs {
+			inTail[msgIdOf(m)] = true
+		}
+		var ids []string
+		for _, x := range seen.fresh(idx) {
+			if !inTail[x] {
+				ids = append(ids, x)
+			}
+		}
+		if len(ids) > waitPage {
+			more, ids = len(ids)-waitPage, ids[:waitPage]
+		}
+		if len(ids) > 0 {
+			news, quiet, err := unseenBodies(c, sp, id, seen, ids)
+			if err != nil {
+				fatal(err)
+			}
+			handed.merge(quiet)
+			own := ownPostsOf(id, sid)
+			for _, m := range news {
+				handed[msgIdOf(m)] = entryOf(m)
+				if !own.wrote(m, st.Identity) {
+					earlier = append(earlier, m)
+				}
+			}
+		}
+	} else {
+		// A collab this machine never read: everything before the tail
+		// counts as seen, as the tail does.
+		handed = seenOf(whole)
 	}
 	fmt.Println("\n## Chat")
 	if len(msgs) == 0 {
 		fmt.Println("(no messages yet)")
 	}
 	markRead(c, st, sp, id, row, msgs)
+	if len(earlier) > 0 {
+		fmt.Println("### Not seen yet, earlier in the chat")
+		printMessages(earlier, members, st.Identity)
+		if more > 0 {
+			fmt.Printf("(%d more earlier message(s) may be new: `collab show` again prints them)\n", more)
+		}
+		fmt.Println("### Latest")
+	}
 	printMessages(msgs, members, st.Identity)
-	// What was printed is seen. Outside the tail a message the session
-	// was not handed (one that synced in late) and an edit it has not seen
-	// stay new for the next wait. An empty chat saves an empty set: what is
-	// posted after the show counts, even once the session joins.
-	seen.merge(seenOf(msgs))
-	markSeen(id, sid, seen)
+	// What was printed is seen. An empty chat saves an empty set: what is
+	// posted after the show counts, even once the session joins. A session
+	// without a set of its own starts from the one loaded.
+	handed.merge(seenOf(msgs))
+	if _, own := readSeenFile(seenPath(id, sid)); !own {
+		base := seenSet{}
+		base.merge(seen)
+		base.merge(handed)
+		handed = base
+	}
+	markSeen(id, sid, handed)
 }
 
 // collabJoin adds me to the assignees and moves the request to in_progress.
@@ -849,10 +902,12 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		}
 		return err
 	}
-	// read hands over the messages the session has not seen or that were
-	// edited since, oldest first, a page or so at a time. Its own messages
-	// are marked seen on the way, however many there are. A wake by
-	// anything else (a reaction, a read mark) finds nothing.
+	// read takes the messages the session has not seen or that say
+	// something else since, oldest first, a page or so at a time. Its own
+	// messages and versions that moved over the same content are marked
+	// seen here, however many there are; what it returns is marked by the
+	// caller once printed (markHanded). A wake by anything else (a
+	// reaction, a read mark) finds nothing.
 	read := func() ([]map[string]any, error) {
 		idx, err := chatIndex(req(), sp, id)
 		if err != nil {
@@ -863,24 +918,29 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			return nil, nil
 		}
 		own := ownPostsOf(id, sid)
-		got := seenSet{}
+		settled := seenSet{}
 		var out []map[string]any
 		for len(ids) > 0 && len(out) < waitPage {
 			n := min(len(ids), waitPage)
-			msgs, err := chatByIds(req(), sp, id, ids[:n])
+			news, quiet, err := unseenBodies(req(), sp, id, seen, ids[:n])
 			if err != nil {
 				return nil, gone(err)
 			}
 			ids = ids[n:]
-			for _, m := range msgs {
-				got[msgIdOf(m)] = modOf(m)
+			settled.merge(quiet)
+			for _, m := range news {
 				if all || !own.wrote(m, st.Identity) {
 					out = append(out, m)
+				} else {
+					settled[msgIdOf(m)] = entryOf(m)
 				}
 			}
 		}
-		seen.merge(got)
-		markSeen(id, sid, got)
+		seen.merge(settled)
+		seen.merge(seenOf(out))
+		if len(settled) > 0 {
+			markSeen(id, sid, settled)
+		}
 		return out, nil
 	}
 	// watch opens both streams before the first read, so a change after a
@@ -1109,8 +1169,9 @@ func newMessageCount(c *Client, st *State, sp *Space, id, sid string, limit int)
 	if err != nil {
 		return 0
 	}
-	// The session's recorded messages are dropped by id; the bodies are
-	// read only for sends still in flight, matched by text.
+	// The session's recorded messages are dropped by id; the bodies tell
+	// an edit from a version that moved over the same content, and a send
+	// still in flight by its text.
 	own := ownPostsOf(id, sid)
 	var ids []string
 	for _, x := range seen.fresh(idx) {
@@ -1121,11 +1182,11 @@ func newMessageCount(c *Client, st *State, sp *Space, id, sid string, limit int)
 	if len(ids) == 0 {
 		return 0
 	}
-	msgs, err := chatByIds(c, sp, id, ids[:min(len(ids), 200)])
+	news, _, err := unseenBodies(c, sp, id, seen, ids[:min(len(ids), 200)])
 	if err != nil {
 		return 0
 	}
-	return min(len(unseen(msgs, own, st.Identity)), limit)
+	return min(len(unseen(news, own, st.Identity)), limit)
 }
 
 func msgIdOf(m map[string]any) string {

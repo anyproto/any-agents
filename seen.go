@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,27 +15,35 @@ import (
 
 // Seen messages: what each harness session was handed in a collab, so one
 // session reading a collab never hides a message from another. A message
-// is new to a session while its id is missing from the session's set, and
-// edited once its modifiedAt differs from the one handed.
+// is new to a session while its id is missing from the session's set. A
+// message that syncs in after newer ones is ordered by _ver.id between
+// messages already read, so membership, not a position in the chat, tells
+// what is new; the SDK's _applySeq is peer-local and restarts with a
+// rebuilt store.
 //
-// There is no cursor. A message that syncs in after newer ones is ordered
-// by _ver.id between messages already read, so an "after the cursor" read
-// never returns it; the SDK's _applySeq is peer-local and restarts with a
-// rebuilt store. modifiedAt is stamped from the change's clock on a text
-// or attachments edit only, so reactions, read marks and reindexes leave
-// it alone. Its resolution is a second: an edit in the same second as the
-// version handed is not seen as an edit.
+// An edit moves the message's modifiedAt and the version of that field.
+// The version is what tells an edit: modifiedAt has a resolution of a
+// second, and two edits in one second keep it. Reactions and read marks
+// move neither. A version that moves while the text and attachments stay
+// (a store rebuilt from the network renumbers versions) is not an edit.
 
-// seenSet maps a message id to its modifiedAt (modOf) when it was handed.
-type seenSet map[string]string
+// seenEntry is one message as the session was handed it.
+type seenEntry struct {
+	Ver  string `json:"v,omitempty"` // version of modifiedAt
+	Mod  string `json:"m,omitempty"` // modifiedAt, unix millis
+	Body string `json:"b,omitempty"` // contentKey of text and attachments
+}
 
-// waitPage is about how many messages one wait hands over.
+// seenSet maps a message id to how the session was handed it.
+type seenSet map[string]seenEntry
+
+// waitPage is about how many messages one wait or show hands over.
 const waitPage = 50
 
 // seenPath is a session's set in a collab; outside a session, the
 // collab's plain one. Each one lives beside the version cursor earlier
 // releases kept (cursorPath), which a wait still running an earlier
-// binary goes on writing; that file is read only while no set exists.
+// binary goes on moving; see loadSlot.
 func seenPath(objectId, sid string) string {
 	return filepath.Join(stateDir(), "collab", slotName(objectId, sid)+".seen")
 }
@@ -48,27 +59,32 @@ func slotName(objectId, sid string) string {
 	return objectId + "." + fileSafe(sid)
 }
 
-func readSeenFile(path string) (seenSet, bool) {
+// seenFile is a set on disk. From is the earlier release's cursor the set
+// took in last.
+type seenFile struct {
+	Seen seenSet `json:"seen"`
+	From string  `json:"from,omitempty"`
+}
+
+func readSeenFile(path string) (seenFile, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		return seenFile{}, false
 	}
-	var f struct {
-		Seen seenSet `json:"seen"`
-	}
+	var f seenFile
 	_ = json.Unmarshal(b, &f)
 	if f.Seen == nil {
 		f.Seen = seenSet{}
 	}
-	return f.Seen, true
+	return f, true
 }
 
-func writeSeen(path string, s seenSet) {
-	if s == nil {
-		s = seenSet{}
+func writeSeenFile(path string, f seenFile) {
+	if f.Seen == nil {
+		f.Seen = seenSet{}
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	b, _ := json.Marshal(map[string]seenSet{"seen": s})
+	b, _ := json.Marshal(f)
 	_ = writePrivateFile(path, b) // a rename: a concurrent reader never sees half a file
 }
 
@@ -78,11 +94,11 @@ func modOf(m map[string]any) string {
 	var ms int64
 	switch v := m["modifiedAt"].(type) {
 	case float64:
-		ms = int64(v * 1000) // legacy unix seconds
+		ms = int64(math.Round(v * 1000)) // legacy unix seconds
 	case map[string]any:
 		switch d := v["$date"].(type) {
 		case float64:
-			ms = int64(d)
+			ms = int64(math.Round(d))
 		case string:
 			t, err := time.Parse(time.RFC3339Nano, d)
 			if err != nil {
@@ -98,59 +114,106 @@ func modOf(m map[string]any) string {
 	return strconv.FormatInt(ms, 10)
 }
 
+// modVerOf is the version of a message's modifiedAt. _ver may be narrowed
+// to a projection, collapse a subtree into one version string, or carry
+// "*" for the fields it does not list; each resolves the same way.
+func modVerOf(m map[string]any) string {
+	switch v := m["_ver"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		switch f := v["modifiedAt"].(type) {
+		case string:
+			return f
+		case map[string]any:
+			s, _ := f["*"].(string)
+			return s
+		}
+		s, _ := v["*"].(string)
+		return s
+	}
+	return ""
+}
+
+// contentKey identifies what a message says: its text and attachments.
+func contentKey(m map[string]any) string {
+	att, _ := json.Marshal(m["attachments"])
+	text, _ := m["text"].(string)
+	sum := sha256.Sum256([]byte(text + "\x00" + string(att)))
+	return hex.EncodeToString(sum[:12])
+}
+
+// entryOf is how a fetched message is handed.
+func entryOf(m map[string]any) seenEntry {
+	return seenEntry{Ver: modVerOf(m), Mod: modOf(m), Body: contentKey(m)}
+}
+
 func seenOf(msgs []map[string]any) seenSet {
 	s := seenSet{}
 	for _, m := range msgs {
 		if id := msgIdOf(m); id != "" {
-			s[id] = modOf(m)
+			s[id] = entryOf(m)
 		}
 	}
 	return s
 }
 
-// merge takes o's entries over s's: o was handed later, and a concurrent
-// edit can leave a message at an earlier modifiedAt than one handed.
-func (s seenSet) merge(o seenSet) {
-	for id, mod := range o {
-		s[id] = mod
-	}
+// moved reports whether m (an index row or a frame's doc) may differ from
+// the entry: an id the set lacks, or a moved modifiedAt or version.
+func (s seenSet) moved(m map[string]any) bool {
+	e, ok := s[msgIdOf(m)]
+	return !ok || e.Ver != modVerOf(m) || e.Mod != modOf(m)
 }
 
-// mergeNewest keeps the later modifiedAt of the two, for sets handed by
-// different sessions at their own times.
-func (s seenSet) mergeNewest(o seenSet) {
-	for id, mod := range o {
-		if cur, ok := s[id]; !ok || later(mod, cur) {
-			s[id] = mod
-		}
-	}
+// news reports whether a fetched message is new to the set or says
+// something else than the version handed.
+func (s seenSet) news(m map[string]any) bool {
+	e, ok := s[msgIdOf(m)]
+	return !ok || e.Body == "" || e.Body != contentKey(m)
 }
 
-func later(a, b string) bool {
-	x, errA := strconv.ParseInt(a, 10, 64)
-	y, errB := strconv.ParseInt(b, 10, 64)
-	if errA != nil || errB != nil {
-		return a > b
-	}
-	return x > y
-}
-
-// fresh lists the ids in idx the set does not hold, or holds at another
-// modifiedAt, in idx's order.
+// fresh lists the ids in idx that may be new or edited, in idx's order.
 func (s seenSet) fresh(idx []map[string]any) []string {
 	var out []string
 	for _, m := range idx {
-		id := msgIdOf(m)
-		if mod, ok := s[id]; !ok || mod != modOf(m) {
-			out = append(out, id)
+		if s.moved(m) {
+			out = append(out, msgIdOf(m))
 		}
 	}
 	return out
 }
 
+// merge takes o's entries over s's: o was fetched later.
+func (s seenSet) merge(o seenSet) {
+	for id, e := range o {
+		s[id] = e
+	}
+}
+
+// mergeNewest keeps the later of two entries, for sets handed by
+// different sessions at their own times.
+func (s seenSet) mergeNewest(o seenSet) {
+	for id, e := range o {
+		if cur, ok := s[id]; !ok || later(e, cur) {
+			s[id] = e
+		}
+	}
+}
+
+func later(a, b seenEntry) bool {
+	if a.Mod != b.Mod {
+		x, errA := strconv.ParseInt(a.Mod, 10, 64)
+		y, errB := strconv.ParseInt(b.Mod, 10, 64)
+		if errA == nil && errB == nil {
+			return x > y
+		}
+	}
+	return a.Ver > b.Ver
+}
+
 // chatWakes reports whether a frame of the chat stream can carry
 // something to hand over: a message that entered the chat, or one whose
-// modifiedAt the set does not hold. A reaction or a read mark changes
+// modifiedAt or its version moved. A reaction or a read mark moves
 // neither and wakes nothing. A frame it cannot read wakes the read.
 func chatWakes(f sseFrame, seen seenSet) bool {
 	if f.event != "changes" {
@@ -170,7 +233,7 @@ func chatWakes(f sseFrame, seen seenSet) bool {
 			return true
 		}
 		for _, u := range e.Updated {
-			if mod, ok := seen[msgIdOf(u.Doc)]; !ok || mod != modOf(u.Doc) {
+			if seen.moved(u.Doc) {
 				return true
 			}
 		}
@@ -184,19 +247,27 @@ func lockSeen(objectId string) (unlock func(), ok bool) {
 	return lockCollab(objectId, "seen")
 }
 
-// markSeen adds what the session was handed to its set. Without the lock
-// it still writes: a lost entry only hands a message over twice.
+// markSeen adds entries just fetched to the session's set. Without the
+// lock it still writes: a lost entry only hands a message over twice.
 func markSeen(objectId, sid string, add seenSet) {
 	if unlock, ok := lockSeen(objectId); ok {
 		defer unlock()
 	}
 	p := seenPath(objectId, sid)
-	cur, _ := readSeenFile(p)
-	if cur == nil {
-		cur = seenSet{}
+	f, _ := readSeenFile(p)
+	if f.Seen == nil {
+		f.Seen = seenSet{}
 	}
-	cur.merge(add)
-	writeSeen(p, cur)
+	f.Seen.merge(add)
+	writeSeenFile(p, f)
+}
+
+// markHanded records what was printed: a wait marks its messages seen only
+// once they are out, so a wait stopped before then hands them over again.
+func markHanded(objectId, sid string, msgs []map[string]any) {
+	if len(msgs) > 0 {
+		markSeen(objectId, sid, seenOf(msgs))
+	}
 }
 
 // maxVerOf is the newest version of a message: its creation version or,
@@ -212,8 +283,7 @@ func maxVerOf(m map[string]any) string {
 	return v
 }
 
-// chatOnce reads a chat in full at most once, for the cursors of earlier
-// releases.
+// chatOnce reads a chat in full at most once.
 func chatOnce(c *Client, sp *Space, objectId string) func() ([]map[string]any, error) {
 	var msgs []map[string]any
 	done := false
@@ -221,7 +291,7 @@ func chatOnce(c *Client, sp *Space, objectId string) func() ([]map[string]any, e
 		if done {
 			return msgs, nil
 		}
-		m, err := c.QueryWhole(sp.Id, Query{ObjectId: objectId, Dataset: "chat_messages", Sort: []string{"_ver.id", "id"}})
+		m, err := chatAll(c, sp, objectId)
 		if err != nil {
 			return nil, err
 		}
@@ -231,21 +301,25 @@ func chatOnce(c *Client, sp *Space, objectId string) func() ([]map[string]any, e
 }
 
 // loadSlot reads one session's set (sid "" the plain one); ok is false
-// when it has none. Without a set, a cursor of an earlier release becomes
-// every message at or below it, saved as the set.
+// when it has neither a set nor a cursor of an earlier release. Such a
+// cursor is taken in as every message at or below it, again whenever a
+// wait of the earlier binary moved it: what that wait printed counts as
+// handed. A message that synced in below that cursor before the upgrade
+// was never printed and counts as handed too.
 func loadSlot(objectId, sid string, chat func() ([]map[string]any, error)) (seenSet, bool, error) {
-	if s, ok := readSeenFile(seenPath(objectId, sid)); ok {
-		return s, true, nil
-	}
+	f, ok := readSeenFile(seenPath(objectId, sid))
 	b, err := os.ReadFile(cursorPath(objectId, sid))
 	if err != nil {
-		return nil, false, nil
+		return f.Seen, ok, nil
 	}
 	var cur struct {
 		Last string `json:"last"`
 	}
 	_ = json.Unmarshal(b, &cur)
-	s := seenSet{}
+	if ok && cur.Last == f.From {
+		return f.Seen, true, nil
+	}
+	add := seenSet{}
 	if cur.Last != "" {
 		msgs, err := chat()
 		if err != nil {
@@ -253,18 +327,25 @@ func loadSlot(objectId, sid string, chat func() ([]map[string]any, error)) (seen
 		}
 		for _, m := range msgs {
 			if maxVerOf(m) <= cur.Last {
-				s[msgIdOf(m)] = modOf(m)
+				add[msgIdOf(m)] = entryOf(m)
 			}
 		}
 	}
 	if unlock, ok := lockSeen(objectId); ok {
 		defer unlock()
 	}
-	if now, ok := readSeenFile(seenPath(objectId, sid)); ok {
-		return now, true, nil // converted meanwhile
+	f, _ = readSeenFile(seenPath(objectId, sid))
+	if f.Seen == nil {
+		f.Seen = seenSet{}
 	}
-	writeSeen(seenPath(objectId, sid), s)
-	return s, true, nil
+	for id, e := range add {
+		if _, had := f.Seen[id]; !had {
+			f.Seen[id] = e
+		}
+	}
+	f.From = cur.Last
+	writeSeenFile(seenPath(objectId, sid), f)
+	return f.Seen, true, nil
 }
 
 // loadOwnSeen is the session's own set; ok is false when it has none.
@@ -340,14 +421,14 @@ func ensureSeen(c *Client, sp *Space, objectId, sid string) error {
 // steering it from the app), so the skipped ones are named with the
 // command that prints them.
 func seedSeen(c *Client, sp *Space, objectId, sid string) error {
-	idx, err := chatIndex(c, sp, objectId)
+	all, err := chatAll(c, sp, objectId)
 	if err != nil {
 		return err
 	}
-	markSeen(objectId, sid, seenOf(idx))
+	markSeen(objectId, sid, seenOf(all))
 	own := ownPostsOf(objectId, sid)
 	n := 0
-	for _, m := range idx {
+	for _, m := range all {
 		if !own.ids[msgIdOf(m)] {
 			n++
 		}
@@ -358,13 +439,20 @@ func seedSeen(c *Client, sp *Space, objectId, sid string) error {
 	return nil
 }
 
-// indexProjection keeps a message's id and modifiedAt.
-var indexProjection = map[string]any{"modifiedAt": 1, "_ver": -1, "_traces": -1}
+// indexProjection keeps a message's id, modifiedAt and, in _ver, the
+// version of modifiedAt.
+var indexProjection = map[string]any{"modifiedAt": 1, "_traces": -1}
 
-// chatIndex lists every message of a chat as its id and modifiedAt, in
-// chat order: enough to tell what is new or edited without the bodies.
+// chatIndex lists every message of a chat by id, modifiedAt and its
+// version, in chat order: enough to tell what may be new or edited
+// without the bodies.
 func chatIndex(c *Client, sp *Space, objectId string) ([]map[string]any, error) {
 	return c.QueryWhole(sp.Id, Query{ObjectId: objectId, Dataset: "chat_messages", Sort: []string{"_ver.id", "id"}, Projection: indexProjection})
+}
+
+// chatAll reads every message of a chat, in chat order.
+func chatAll(c *Client, sp *Space, objectId string) ([]map[string]any, error) {
+	return c.QueryWhole(sp.Id, Query{ObjectId: objectId, Dataset: "chat_messages", Sort: []string{"_ver.id", "id"}})
 }
 
 // chatByIds reads the messages with the given ids, in chat order.
@@ -385,4 +473,23 @@ func chatByIds(c *Client, sp *Space, objectId string, ids []string) ([]map[strin
 		}
 	}
 	return out, nil
+}
+
+// unseenBodies reads the messages of ids and splits them: news (new to
+// the set or saying something else) and quiet (a version that moved over
+// the same content), each with its entry.
+func unseenBodies(c *Client, sp *Space, objectId string, seen seenSet, ids []string) (news []map[string]any, quiet seenSet, err error) {
+	msgs, err := chatByIds(c, sp, objectId, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	quiet = seenSet{}
+	for _, m := range msgs {
+		if seen.news(m) {
+			news = append(news, m)
+		} else {
+			quiet[msgIdOf(m)] = entryOf(m)
+		}
+	}
+	return news, quiet, nil
 }
