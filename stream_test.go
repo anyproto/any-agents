@@ -729,3 +729,27 @@ func TestSubscribeOpenError(t *testing.T) {
 		t.Fatalf("open = %v", err)
 	}
 }
+
+// A chat stream that commits, then fails its open on a deleted collab,
+// ends the wait as deleted, the same as a refused open.
+func TestWaitDeletedOnLateOpenFailure(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch p := r.URL.Path; {
+		case strings.HasSuffix(p, "/objects/query/subscribe"):
+			serveStream(w, r, "[]", nil)
+		case strings.HasSuffix(p, "/query/subscribe"):
+			sse(w, "event: ready\ndata: {}\n\n", "event: closed\ndata: {\"reason\":\"open_failed\",\"status\":404,\"code\":\"object.not_found\"}\n\n")
+		case strings.HasSuffix(p, "/objects/obj"):
+			w.WriteHeader(410)
+			_, _ = w.Write([]byte(`{"error":{"code":"object.deleted","message":"no"}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	inSession(t, "s1")
+	saveCursor("obj", "s1", "")
+	_, _, err := collabWait(c, &State{}, waitSpace, "obj", 10*time.Second, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "was deleted") {
+		t.Fatalf("want a deleted-collab error, got %v", err)
+	}
+}

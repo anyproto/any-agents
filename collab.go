@@ -898,7 +898,7 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			}
 			if _, err := s.awaitSnapshot(snapFor()); err != nil {
 				s.Close()
-				return nil, err
+				return nil, gone(err)
 			}
 			return s, nil
 		}
@@ -935,9 +935,9 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 				return nil, "", fmt.Errorf("the server now runs another account (%s, expected %s); not resuming", shortId(acc.Id), shortId(st.Identity))
 			}
 		}
-		// The backoff resets only once the streams stayed up streamHealthy:
-		// a server that ends every stream soon after it opens, frames or
-		// not, is reopened ever more slowly, not every 2s.
+		// The backoff resets only once the streams stayed up streamHealthy,
+		// whatever then ends them: a server that ends every stream soon
+		// after it opens, frames or not, is reopened ever more slowly.
 		live := time.Now()
 		ended := func(err error) error {
 			if time.Since(live) >= streamHealthy {
@@ -950,7 +950,7 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		for {
 			out, err := read()
 			if err != nil {
-				return nil, "", err
+				return nil, "", ended(err)
 			}
 			// The outage ends with a read that went through: streams that
 			// open while reads fail are still an outage.
@@ -967,7 +967,7 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 				// read. What lands meanwhile is read after the new snapshot.
 				next, err := openChat()
 				if err != nil {
-					return nil, "", err
+					return nil, "", ended(err)
 				}
 				chat.Close()
 				chat, chatCursor = next, cursor

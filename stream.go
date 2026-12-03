@@ -69,8 +69,9 @@ var maxFrameLine = 32 << 20
 
 // Subscribe opens a windowed live view (POST …/query/subscribe) whose
 // frames arrive until it is closed, the server ends it or it stalls. Only
-// the open is bounded by openTimeout; an error before the stream commits
-// is the usual *apiError.
+// the open is bounded by openTimeout. A refusal, at the open or as
+// closed{open_failed}, is an *apiError for a 4xx and a *streamEndError,
+// reopened like any stream end, for a 5xx.
 func (c *Client) Subscribe(path string, q Query, openTimeout time.Duration) (*eventStream, error) {
 	b, err := json.Marshal(q)
 	if err != nil {
