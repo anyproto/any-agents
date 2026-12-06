@@ -15,7 +15,9 @@ import (
 // the scratch notes as its body, a transcript attachment, and relations
 // to the project and machine. Docs created in the session point back
 // through originSession; the session's docs are its backlinks. `session
-// share` copies the page into a collab space.
+// share` copies the page into a collab space. The page also names the
+// herdr-core terminal the session runs in and the collabs it took part
+// in; those two stay in the private space.
 
 func sessionById(c *Client, sp *Space, sid string) map[string]any {
 	// The session page's own id or link (what the session-start context
@@ -45,28 +47,37 @@ func sessionStart(c *Client, st *State, tool Tool, sessionId, cwd, source string
 		return "", err
 	}
 	now := time.Now()
+	term := terminalId()
 	row := sessionById(c, sp, sessionId)
 	var objectId string
 	if row != nil {
 		objectId, _ = row["id"].(string)
-		_ = c.SetProperties(sp.Id, objectId, sp.owner("session"), props(sp, "session", map[string]any{
-			"status": []string{"active"}, "machine": linkList([]string{sp.MachineObjectId}),
-		}))
+		// A resumed session may sit in another terminal, or in none.
+		if err := c.SetProperties(sp.Id, objectId, sp.owner("session"), props(sp, "session", map[string]any{
+			"status": []string{"active"}, "machine": linkList([]string{sp.MachineObjectId}), "terminal": terminalVal(term),
+		})); err == nil {
+			saveTerminal(sp, sessionId, term)
+		}
 		_ = c.MarkdownAppend(sp.Id, objectId, fmt.Sprintf("\nResumed %s (%s).\n", now.Format(time.RFC3339), source))
 	} else {
 		host, _ := os.Hostname()
 		title := fmt.Sprintf("%s %s %s", scope, now.Format("2006-01-02 15:04"), shortId(sessionId))
 		body := fmt.Sprintf("Started %s on %s in `%s` (session `%s`).\n", now.Format(time.RFC3339), host, cwd, sessionId)
+		vals := map[string]any{
+			"sessionId": sessionId, "cwd": cwd, "host": host, "status": []string{"active"}, "startedAt": dateVal(now),
+			"tool": []string{tool.Name()}, "toolVersion": tool.Version(), "owner": []string{st.me()},
+			"project": linkList([]string{projectId}), "machine": linkList([]string{sp.MachineObjectId}),
+		}
+		if term != "" {
+			vals["terminal"] = term
+		}
 		objectId, err = newObject(c, sp, pageType, []string{sp.owner("session")}, title, map[string]map[string]any{
-			sp.owner("session"): props(sp, "session", map[string]any{
-				"sessionId": sessionId, "cwd": cwd, "host": host, "status": []string{"active"}, "startedAt": dateVal(now),
-				"tool": []string{tool.Name()}, "toolVersion": tool.Version(), "owner": []string{st.me()},
-				"project": linkList([]string{projectId}), "machine": linkList([]string{sp.MachineObjectId}),
-			}),
+			sp.owner("session"): props(sp, "session", vals),
 		}, body)
 		if err != nil {
 			return "", err
 		}
+		saveTerminal(sp, sessionId, term)
 	}
 	if tool.Name() == "claude" {
 		st.LastSessionId = sessionId // retain the pre-Codex on-disk format
@@ -135,6 +146,119 @@ func readMemoryIndex(memDir string) string {
 		out = trunc(out, 8192)
 	}
 	return out
+}
+
+// --- terminal and collabs ---
+//
+// Two properties tie a session to herdr: terminal is the herdr-core
+// terminal the agent runs in ($HC_TERMINAL_ID, with host it names the
+// terminal), collabs lists the collabs the session took part in, an
+// array of global links the link index records, so the backlinks of a
+// collab name its sessions. Both exist in the private space only. What this
+// machine wrote is kept under <state dir>/session/, so the prompt hook
+// and the collab commands write only on a change.
+
+// terminalId is the herdr-core terminal this process runs in, or "".
+func terminalId() string { return strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")) }
+
+// terminalVal is the property value: no terminal clears it.
+func terminalVal(term string) any {
+	if term == "" {
+		return nil
+	}
+	return term
+}
+
+func sessionFile(sessionId, ext string) string {
+	return filepath.Join(stateDir(), "session", fileSafe(sessionId)+ext)
+}
+
+// lastTerminal is the terminal last written for the session; "" when
+// none was (a page without the property reads the same).
+func lastTerminal(sessionId string) string {
+	b, _ := os.ReadFile(sessionFile(sessionId, ".terminal"))
+	return strings.TrimSpace(string(b))
+}
+
+// saveTerminal records a written terminal. A space without the property
+// (set up by an older any-agents) took no write, so nothing is recorded.
+func saveTerminal(sp *Space, sessionId, term string) {
+	if sessionId == "" || sp.prop("session", "terminal") == "" {
+		return
+	}
+	p := sessionFile(sessionId, ".terminal")
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	_ = writePrivateFile(p, []byte(term+"\n"))
+}
+
+// syncSessionTerminal writes the terminal when it is not the one this
+// session last wrote: a session started before the property existed, or
+// one that moved to another terminal without a session start.
+func syncSessionTerminal(c *Client, st *State, sessionId string) error {
+	sp := st.private()
+	term := terminalId()
+	if sessionId == "" || sp.prop("session", "terminal") == "" || term == lastTerminal(sessionId) {
+		return nil
+	}
+	row := sessionById(c, sp, sessionId)
+	if row == nil {
+		return nil // no page yet: the next session start writes it
+	}
+	objectId, _ := row["id"].(string)
+	if err := c.SetProperties(sp.Id, objectId, sp.owner("session"), props(sp, "session", map[string]any{
+		"terminal": terminalVal(term),
+	})); err != nil {
+		return err
+	}
+	saveTerminal(sp, sessionId, term)
+	return nil
+}
+
+// sessionNoted reports whether this machine already listed the collab on
+// the session's page (the first join of a session writes its body line).
+func sessionNoted(sessionId, link string) bool {
+	b, err := os.ReadFile(sessionFile(sessionId, ".collabs"))
+	return err == nil && contains(strings.Fields(string(b)), link)
+}
+
+// noteSessionCollab adds a collab's link to the collabs of the session
+// this command runs in, when it is not there yet. Outside a session it
+// does nothing. A session page that cannot be read is left alone, so a
+// failed read never replaces the list; a failed write is logged and the
+// next collab command tries again.
+func noteSessionCollab(c *Client, st *State, sp *Space, collabId string) {
+	sid := currentSessionId()
+	priv := st.private()
+	if sid == "" || priv == nil || priv.prop("session", "collabs") == "" {
+		return
+	}
+	link := globalLink(sp.Id, collabId)
+	known := sessionFile(sid, ".collabs")
+	if sessionNoted(sid, link) {
+		return
+	}
+	row := sessionById(quickClient(c), priv, sid)
+	if row == nil {
+		return
+	}
+	t := priv.owner("session")
+	var links []string
+	cur, _ := group(row, t)[priv.prop("session", "collabs")].([]any)
+	for _, v := range cur {
+		if s, ok := v.(string); ok && s != "" {
+			links = append(links, s)
+		}
+	}
+	if !contains(links, link) {
+		objectId, _ := row["id"].(string)
+		if err := c.SetProperties(priv.Id, objectId, t, props(priv, "session", map[string]any{
+			"collabs": append(links, link),
+		})); err != nil {
+			fmt.Fprintf(os.Stderr, "any-agents: session collabs: %v\n", err)
+			return
+		}
+	}
+	appendLine(known, link)
 }
 
 // sessionReopen restores a session marked ended on an idle Stop when the

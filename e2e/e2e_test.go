@@ -636,6 +636,9 @@ var expectedProps = map[string][]string{
 	"collab": {"status", "requester", "assignees", "project", "linear", "related", "date", "resolvedAt", "originSession", "agreed"},
 }
 
+// privateProps are declared `private: true`: the private space only.
+var privateProps = map[string][]string{"session": {"terminal", "collabs"}}
+
 var bundleIds = map[string]string{
 	"app": "agents/v1", "project": "agents-project/v1", "machine": "agents-machine/v1",
 	"session": "agents-session/v1", "doc": "agents-doc/v1", "task": "agents-task/v1",
@@ -674,6 +677,12 @@ func checkSpaceSetup(t *testing.T, sp *spaceState) {
 		for _, x := range expectedProps[name] {
 			if sp.prop(name, x) == "" {
 				t.Errorf("%s: state.json caches no property id for %s.%s", sp.Name, name, x)
+			}
+		}
+		// private properties stay out of collab spaces
+		for _, x := range privateProps[name] {
+			if got := sp.prop(name, x); (got != "") != (sp.Kind == "private") {
+				t.Errorf("%s (%s): property id for %s.%s = %q", sp.Name, sp.Kind, name, x, got)
 			}
 		}
 	}
