@@ -197,8 +197,37 @@ func TestEnsureBundlesAddsPrivatePropsOnlyInPrivateSpace(t *testing.T) {
 	}
 }
 
+// inHerdr makes the test run in herdr terminal id ("" for none), with
+// the other sources of terminalId cleared, so the terminal the tests run
+// in does not count.
+func inHerdr(t *testing.T, id string) {
+	t.Helper()
+	t.Setenv("ANY_AGENTS_TERMINAL", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("HC_TERMINAL_ID", id)
+}
+
+func TestTerminalId(t *testing.T) {
+	for _, c := range []struct{ own, herdr, tmux, want string }{
+		{"", "", "", ""},
+		{"", "t3", "", "herdr:t3"},
+		{"", " t3\n", "", "herdr:t3"},
+		{"", "", "%5", "tmux:%5"},
+		{"", "t3", "%5", "herdr:t3"},
+		{"wezterm:12", "t3", "%5", "wezterm:12"},
+		{" ", "", "%5", "tmux:%5"},
+	} {
+		t.Setenv("ANY_AGENTS_TERMINAL", c.own)
+		t.Setenv("HC_TERMINAL_ID", c.herdr)
+		t.Setenv("TMUX_PANE", c.tmux)
+		if got := terminalId(); got != c.want {
+			t.Errorf("ANY_AGENTS_TERMINAL=%q HC_TERMINAL_ID=%q TMUX_PANE=%q: %q, want %q", c.own, c.herdr, c.tmux, got, c.want)
+		}
+	}
+}
+
 // The prompt hook writes the terminal once per change, and nothing for a
-// session outside herdr.
+// session outside a terminal it knows.
 func TestSyncSessionTerminal(t *testing.T) {
 	srv := &sessionServer{row: map[string]any{}}
 	c := srv.client(t)
@@ -209,48 +238,48 @@ func TestSyncSessionTerminal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("HC_TERMINAL_ID", "")
+	inHerdr(t, "")
 	sync()
 	if srv.queries != 0 || len(srv.writes) != 0 {
-		t.Fatalf("outside herdr: %d queries, writes %v", srv.queries, srv.writes)
+		t.Fatalf("outside a terminal: %d queries, writes %v", srv.queries, srv.writes)
 	}
-	t.Setenv("HC_TERMINAL_ID", "t3")
+	inHerdr(t, "t3")
 	sync()
 	sync()
-	if n := srv.written(`"p-terminal":"t3"`); n != 1 || len(srv.writes) != 1 {
+	if n := srv.written(`"p-terminal":"herdr:t3"`); n != 1 || len(srv.writes) != 1 {
 		t.Fatalf("t3 written %d times, writes %v", n, srv.writes)
 	}
-	t.Setenv("HC_TERMINAL_ID", "t7")
+	inHerdr(t, "t7")
 	sync()
-	if srv.row["p-terminal"] != "t7" {
+	if srv.row["p-terminal"] != "herdr:t7" {
 		t.Fatalf("after a move: %v", srv.row)
 	}
-	t.Setenv("HC_TERMINAL_ID", "")
+	inHerdr(t, "")
 	sync()
 	sync()
 	if v, ok := srv.row["p-terminal"]; !ok || v != nil || len(srv.writes) != 3 {
-		t.Fatalf("left herdr: row %v, writes %v", srv.row, srv.writes)
+		t.Fatalf("left the terminal: row %v, writes %v", srv.row, srv.writes)
 	}
 	// another session has its own record
-	t.Setenv("HC_TERMINAL_ID", "t7")
+	inHerdr(t, "t7")
 	if err := syncSessionTerminal(c, st, "s2"); err != nil || len(srv.writes) != 4 {
 		t.Fatalf("s2: %v, writes %v", err, srv.writes)
 	}
 	// a failed write is retried
 	srv.failQuery = true
-	t.Setenv("HC_TERMINAL_ID", "t9")
+	inHerdr(t, "t9")
 	sync()
 	srv.failQuery = false
 	sync()
-	if srv.row["p-terminal"] != "t9" {
+	if srv.row["p-terminal"] != "herdr:t9" {
 		t.Fatalf("after a failed lookup: %v", srv.row)
 	}
 	// a space set up before the property existed takes no write
 	delete(st.private().bundle("session").Props, "terminal")
-	t.Setenv("HC_TERMINAL_ID", "t1")
+	inHerdr(t, "t1")
 	before := len(srv.writes)
 	sync()
-	if len(srv.writes) != before || lastTerminal("s1") != "t9" {
+	if len(srv.writes) != before || lastTerminal("s1") != "herdr:t9" {
 		t.Fatalf("without the property: writes %v, recorded %q", srv.writes, lastTerminal("s1"))
 	}
 }
@@ -335,7 +364,7 @@ func TestShareSessionKeepsTerminalAndCollabsPrivate(t *testing.T) {
 	st := privateState()
 	row := map[string]any{"id": "so", "any": map[string]any{"name": "sess page"}, "sess": map[string]any{
 		"p-sid": "s1", "p-host": "mac", "p-summary": "did things", "p-cwd": "/w",
-		"p-terminal": "t3", "p-collabs": []any{globalLink("team", "c1")},
+		"p-terminal": "herdr:t3", "p-collabs": []any{globalLink("team", "c1")},
 	}}
 	srv.row = map[string]any{}
 	id, err := shareSession(c, st, row, st.space("team"), false)
@@ -345,7 +374,7 @@ func TestShareSessionKeepsTerminalAndCollabsPrivate(t *testing.T) {
 	if srv.written(`"t-host":"mac"`) != 1 || srv.written(`"p-sharedTo":"any://o/team/new"`) != 1 {
 		t.Fatalf("the copy was not made as expected: %v", srv.writes)
 	}
-	for _, leak := range []string{"t3", "any://o/team/c1", "terminal", "collabs"} {
+	for _, leak := range []string{"herdr:t3", "any://o/team/c1", "terminal", "collabs"} {
 		if n := srv.written(leak); n != 0 {
 			t.Errorf("%q reached the server in %d write(s): %v", leak, n, srv.writes)
 		}
@@ -355,26 +384,26 @@ func TestShareSessionKeepsTerminalAndCollabsPrivate(t *testing.T) {
 // A resumed session writes the terminal it now sits in and records it,
 // so the next prompt writes nothing.
 func TestSessionStartWritesTerminalOnResume(t *testing.T) {
-	srv := &sessionServer{row: map[string]any{"p-terminal": "t1"}}
+	srv := &sessionServer{row: map[string]any{"p-terminal": "herdr:t1"}}
 	c := srv.client(t)
 	st := privateState()
-	t.Setenv("HC_TERMINAL_ID", "t3")
+	inHerdr(t, "t3")
 	if _, err := sessionStart(c, st, &claudeTool{}, "s1", t.TempDir(), "resume"); err != nil {
 		t.Fatal(err)
 	}
-	if srv.row["p-terminal"] != "t3" || lastTerminal("s1") != "t3" {
+	if srv.row["p-terminal"] != "herdr:t3" || lastTerminal("s1") != "herdr:t3" {
 		t.Fatalf("resume: row %v, recorded %q", srv.row, lastTerminal("s1"))
 	}
 	before := len(srv.writes)
 	if err := syncSessionTerminal(c, st, "s1"); err != nil || len(srv.writes) != before {
 		t.Fatalf("prompt after resume: %v, writes %v", err, srv.writes[before:])
 	}
-	// resumed outside herdr: the terminal is cleared
-	t.Setenv("HC_TERMINAL_ID", "")
+	// resumed outside a terminal: the terminal is cleared
+	inHerdr(t, "")
 	if _, err := sessionStart(c, st, &claudeTool{}, "s1", t.TempDir(), "resume"); err != nil {
 		t.Fatal(err)
 	}
 	if v, ok := srv.row["p-terminal"]; !ok || v != nil || lastTerminal("s1") != "" {
-		t.Fatalf("resume outside herdr: row %v, recorded %q", srv.row, lastTerminal("s1"))
+		t.Fatalf("resume outside a terminal: row %v, recorded %q", srv.row, lastTerminal("s1"))
 	}
 }

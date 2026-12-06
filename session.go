@@ -16,8 +16,8 @@ import (
 // to the project and machine. Docs created in the session point back
 // through originSession; the session's docs are its backlinks. `session
 // share` copies the page into a collab space. The page also names the
-// herdr-core terminal the session runs in and the collabs it took part
-// in; those two stay in the private space.
+// terminal the session runs in and the collabs it took part in; those
+// two stay in the private space.
 
 func sessionById(c *Client, sp *Space, sid string) map[string]any {
 	// The session page's own id or link (what the session-start context
@@ -150,16 +150,32 @@ func readMemoryIndex(memDir string) string {
 
 // --- terminal and collabs ---
 //
-// Two properties tie a session to herdr: terminal is the herdr-core
-// terminal the agent runs in ($HC_TERMINAL_ID, with host it names the
+// Two properties say where a session runs and what it works on, so a
+// client can find the agent working on a collab: terminal is the
+// terminal the agent runs in (terminalId; with host it names one
 // terminal), collabs lists the collabs the session took part in, an
 // array of global links the link index records, so the backlinks of a
 // collab name its sessions. Both exist in the private space only. What this
 // machine wrote is kept under <state dir>/session/, so the prompt hook
 // and the collab commands write only on a change.
 
-// terminalId is the herdr-core terminal this process runs in, or "".
-func terminalId() string { return strings.TrimSpace(os.Getenv("HC_TERMINAL_ID")) }
+// terminalId names the terminal this process runs in as <app>:<id>, from
+// the first source set: $ANY_AGENTS_TERMINAL as given (any terminal app
+// can set it), herdr-core's $HC_TERMINAL_ID as herdr:<id>, tmux's
+// $TMUX_PANE as tmux:<id>. "" in none of them. herdr comes before tmux:
+// a program started from a tmux pane inherits $TMUX_PANE, terminals of
+// an app started there included.
+func terminalId() string {
+	if v := strings.TrimSpace(os.Getenv("ANY_AGENTS_TERMINAL")); v != "" {
+		return v
+	}
+	for _, t := range []struct{ app, env string }{{"herdr", "HC_TERMINAL_ID"}, {"tmux", "TMUX_PANE"}} {
+		if v := strings.TrimSpace(os.Getenv(t.env)); v != "" {
+			return t.app + ":" + v
+		}
+	}
+	return ""
+}
 
 // terminalVal is the property value: no terminal clears it.
 func terminalVal(term string) any {
