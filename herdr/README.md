@@ -1,0 +1,80 @@
+# any-agents collabs in herdr
+
+A [herdr](https://herdr.dev) mod that shows your any-agents collabs next to
+the agents working on them. It talks to the any server directly; nothing
+goes through an agent.
+
+- **Sidebar:** a Collabs section with the open collabs that ask you, yours,
+  and those nobody took, with unread counts, toasts and a Dock badge.
+- **All collabs:** every collab, closed ones and those assigned to others
+  included, with a filter. Open it from the section or the palette
+  (**Collabs**).
+- **Beside the agent:** when an agent session running in a herdr terminal
+  takes part in a collab, the collab (its request and chat) opens in a pane
+  next to that agent. Reply, close, cancel or reopen there, as yourself.
+- **Resume:** when the sessions on this computer that worked on a collab
+  have ended, its pane offers to resume the newest one (Claude Code or
+  Codex).
+
+## Install
+
+You need the herdr desktop app, any-agents set up on this computer with a
+collab space, and the any server running (the Any desktop app, or
+`any run`).
+
+1. Install any-agents from this branch. Until anyproto/any-agents#14 and
+   #15 are merged, only this branch records on each session page the
+   terminal it runs in and the collabs it took part in:
+
+   ```sh
+   git clone -b herdr-mod https://github.com/anyproto/any-agents
+   cd any-agents
+   make build && ./bin/any-agents install
+   ```
+
+   Sessions that are already running record their terminal on their next
+   prompt.
+
+2. Copy the mod. herdr loads it right away:
+
+   ```sh
+   mkdir -p ~/.config/herdr-app/mods
+   cp -R herdr/mods/collabs ~/.config/herdr-app/mods/
+   ```
+
+   The palette's **Collabs** now opens All collabs.
+
+3. Add the sidebar section. A shipped layout takes no new blocks, so clone
+   yours first (this also switches to the clone):
+
+   ```sh
+   herdr-app do layout.clone '{"name":"main","as":"main-collabs"}'
+   ```
+
+   Then, in `~/.config/herdr-app/layouts/main-collabs.json`, add this block
+   to the sidebar's list, after the agents block (the one with
+   `"mod": "sheet-side"` and `"part": "agents"`):
+
+   ```json
+   {
+     "id": "collabs",
+     "type": "block",
+     "content": { "mod": "collabs", "props": { "part": "block" } },
+     "size": { "weight": 1 },
+     "min": 90
+   }
+   ```
+
+   Or ask an agent running in herdr to add it. The section is what follows
+   your agents and opens collab panes beside them, so keep it in the layout
+   you use.
+
+To update, pull this branch and repeat steps 1 and 2.
+
+## Development
+
+```sh
+node --test herdr/mods/collabs/*.test.js
+herdr-app check herdr/mods/collabs
+node herdr/dev/smoke.mjs     # reads the live subscriptions, writes nothing
+```

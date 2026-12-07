@@ -1,0 +1,422 @@
+// Collabs: any-agents help requests in herdr.
+//
+// props.part:
+//   "block"  a sidebar row in a personal layout: counts, toasts and the Dock
+//            badge; it stays alive with its layout, so it is what notifies.
+//   "pane"   a collab pane beside an agent: props.collabs lists the collabs.
+//   "join"   the Join dialog for props.link.
+//   (none)   the inbox, opened from the block, the palette or a toast.
+//
+// Live data comes straight from the any server (live.js); the rules are in
+// model.js.
+
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, run, panes, focused, shared, setShared } from "herdr";
+import { Live } from "./live.js";
+import { Pane } from "./pane.js";
+import { Join } from "./join.js";
+import { openInbox, showCollab } from "./open.js";
+import { errorLine } from "./ui.js";
+import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, OPEN } from "./model.js";
+
+const TABS_KEY = "collabs.tabs"; // tab id → collab links of its agents
+const ADDED_KEY = "collabs.added"; // "terminal|link" a pane was added for
+const FOLDED_KEY = "collabs.folded"; // localStorage: the sidebar groups folded
+
+const GROUPS = [
+  { id: "asking", label: "Asks you", color: "blocked" },
+  { id: "yours", label: "Yours", color: "accent" },
+  { id: "open", label: "Nobody took", color: "muted" },
+];
+
+const STATUS_COLOR = { request: "working", in_progress: "accent", done: "done", canceled: "idle" };
+
+function openUrl(url) {
+  if (!url) return;
+  exec(window()?.platform === "macos" ? "open" : "xdg-open", [url]).catch(() => {});
+}
+
+
+export default class Collabs extends View {
+  init(_props, cx) {
+    this.part = ["block", "pane", "join"].includes(props()?.part) ? props().part : "inbox";
+    if (this.part === "pane" || this.part === "join") {
+      this.pane = this.part === "pane" ? new Pane() : new Join();
+      this.pane.init(cx);
+      return;
+    }
+    this.live = new Live();
+    this.view = { asking: [], yours: [], open: [], others: [], closed: [], unread: 0 };
+    if (this.part === "inbox") {
+      this.filter = InputState.new({ placeholder: "Filter: words of a title, a person or a space" });
+      this.filter.on("change", (_e, cx) => cx.notify());
+    }
+    this.seen = null; // what the block last told the user about
+    this.badge = undefined;
+    this.tabsSent = null;
+    this.entries = []; // live agents' collabs, from link()
+    try {
+      this.folded = new Set(JSON.parse(localStorage.getItem(FOLDED_KEY) ?? '["open"]'));
+    } catch {
+      this.folded = new Set(["open"]);
+    }
+    if (checking()) return;
+    this.filter?.focus();
+    this.live.start(cx, (cx) => this.changed(cx));
+    this.linkSig = null;
+  }
+
+  // Collab panes for live agents: publishes which collabs the agents of
+  // each tab are in (a collab pane there picks them up), and gives the shown
+  // tab a pane when it has none, once per terminal and collab. A pane the
+  // user closed is not added again. Focus goes back where it was.
+  // Runs on every subscription event (changed) and after a render that
+  // follows a change of herdr's panes or focus: nothing polls.
+  link() {
+    if (!this.live.ready) return;
+    const open = new Set(this.live.collabs().filter((c) => OPEN.includes(c.status)).map((c) => c.link));
+    const ps = panes();
+    const entries = (this.entries = agentLinks(this.live.sessions(), ps, open));
+    const tabs = {};
+    for (const e of entries) if (!(tabs[e.tab] ??= []).includes(e.link)) tabs[e.tab].push(e.link);
+    const json = JSON.stringify(tabs);
+    if (json !== this.tabsSent) {
+      this.tabsSent = json;
+      setShared(TABS_KEY, tabs);
+    }
+    const f = focused();
+    const here = entries.filter((e) => e.tab === f?.tab);
+    const added = new Set(shared(ADDED_KEY) ?? []);
+    const key = (e) => `${e.terminal}|${e.link}`;
+    const fresh = here.filter((e) => !added.has(key(e)));
+    if (!fresh.length) return;
+    for (const e of here) added.add(key(e));
+    setShared(ADDED_KEY, [...added].slice(-500));
+    if (ps.some((p) => p.mod === "collabs" && p.tab === f.tab)) return;
+    run("pane.split", { pane: fresh[0].pane, direction: "right", mod: "collabs", props: { part: "pane", collabs: tabs[f.tab], tab: f.tab } });
+    if (f.pane) run("pane.focus", { pane: f.pane });
+  }
+
+  changed(cx) {
+    const me = this.live.me;
+    const collabs = this.live.collabs();
+    this.view = inbox(collabs, me);
+    if (this.part === "block" && this.live.ready) {
+      this.tell(collabs, me);
+      this.link();
+    }
+    cx.notify();
+  }
+
+  // herdr re-renders on a change of panes, tabs or focus. The block links
+  // after such a render (side effects don't belong in render itself).
+  watchHerdr(cx) {
+    const f = focused();
+    const sig = `${f?.tab}|${panes()
+      .map((p) => `${p.pane}:${p.terminal ?? p.mod}:${p.tab}:${p.cwd ?? ""}`)
+      .join(",")}`;
+    if (sig === this.linkSig) return;
+    this.linkSig = sig;
+    cx.timer.after(0, () => this.link());
+  }
+
+  // Toasts and the badge, from the block only.
+  tell(collabs, me) {
+    const { asking, closed, next } = changes(this.seen, collabs, me);
+    this.seen = next;
+    for (const c of asking) {
+      notify({
+        title: "A collab asks you",
+        body: `${c.name} (${this.live.name(c.requester)})`,
+        level: "info",
+        action: { name: "mod.open", args: { name: "collabs" } },
+      });
+    }
+    for (const c of closed) notify({ title: `Collab ${c.status}`, body: c.name, level: "success" });
+    const badge = this.view.asking.length ? String(this.view.asking.length) : null;
+    if (badge !== this.badge) {
+      this.badge = badge;
+      setBadge(badge);
+    }
+  }
+
+  async close() {
+    if (this.pane) return this.pane.close();
+    this.live.stop();
+    if (this.part === "block" && this.badge) setBadge(null);
+  }
+
+  render(cx) {
+    if (this.pane) return this.pane.render(cx);
+    if (!checking()) this.live.healLater(cx);
+    if (this.part === "block") this.watchHerdr(cx);
+    return this.part === "block" ? this.renderBlock(cx) : this.renderInbox(cx);
+  }
+
+  // The sidebar section, grouped like the Agents list: who asks me, what I
+  // take part in, and (folded) what nobody took. Only open collabs.
+  renderBlock() {
+    const t = theme();
+    const { asking, yours, open } = this.view;
+    const count = asking.length + yours.length;
+    const now = Date.now();
+    const tab = focused()?.tab;
+    const heading = h_flex()
+      .h(30)
+      .flex_none()
+      .mx(8)
+      .mt(6)
+      .px(8)
+      .items_center()
+      .justify_between()
+      .text_size(11.5)
+      .font_medium()
+      .text_color(t.dim)
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child("Collabs")
+          .when(count > 0, (el) => el.child(div().text_color(t.dim).opacity(0.8).child(String(count)))),
+      )
+      .child(
+        h_flex()
+          .id("collabs-inbox-open")
+          .size(26)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(7)
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .cursor_pointer()
+          .tooltip("All collabs")
+          .on_click(() => openInbox())
+          .child("⋯"),
+      );
+    const row = (c) => {
+      const agent = this.entries.find((e) => e.link === c.link);
+      const here = this.entries.some((e) => e.link === c.link && e.tab === tab);
+      const dot = { request: t.working, in_progress: t.accent }[c.status] ?? t.dim;
+      return h_flex()
+        .id(`collab-row-${c.id}`)
+        .h(30)
+        .px(8)
+        .gap(7)
+        .rounded(7)
+        .flex_none()
+        .items_center()
+        .cursor_pointer()
+        .when(here, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover))
+        .tooltip(c.name)
+        .on_click(() => {
+          // An agent of mine works on it: go to it, with the collab beside it
+          // (back again if its pane was closed). Else open the collab here.
+          if (agent) {
+            showCollab(c.link, { tab: agent.tab, pane: agent.pane });
+            run("pane.focus", { pane: agent.pane });
+          } else showCollab(c.link);
+        })
+        .child(div().size(7).flex_none().rounded(4).bg(dot))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.name))
+        .when(Boolean(agent), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("agent")))
+        .child(
+          c.unread > 0
+            ? div().flex_none().px(5).h(18).rounded(5).bg(t.accent + "26").text_size(10.5).font_semibold().text_color(t.accent).flex().items_center().child(`+${c.unread}`)
+            : div().flex_none().text_size(11.5).text_color(t.dim).child(ago(c.modifiedAt, now)),
+        );
+    };
+    const lists = { asking, yours, open };
+    const groups = GROUPS.flatMap((g) => {
+      const items = lists[g.id];
+      if (!items.length) return [];
+      const isOpen = !this.folded.has(g.id);
+      const header = h_flex()
+        .id(`collab-group-${g.id}`)
+        .mt(4)
+        .h(26)
+        .px(8)
+        .gap(7)
+        .flex_none()
+        .items_center()
+        .text_size(11.5)
+        .text_color(t[g.color] ?? t.dim)
+        .rounded(7)
+        .hover((s) => s.bg(t.hover))
+        .cursor_pointer()
+        .on_click((_e, cx) => {
+          if (isOpen) this.folded.add(g.id);
+          else this.folded.delete(g.id);
+          localStorage.setItem(FOLDED_KEY, JSON.stringify([...this.folded]));
+          cx.notify();
+        })
+        .child(div().font_medium().truncate().child(g.label))
+        .child(div().text_color(t.dim).child(String(items.length)))
+        .child(div().flex_1())
+        .when(!isOpen || g.id === "open", (el) => el.child(svg(`mods/workspace-chrome/chevron-${isOpen ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
+      return [header, ...(isOpen ? items.map(row) : [])];
+    });
+    return v_flex()
+      .id("collabs-block")
+      .size_full()
+      .min_h(0)
+      .text_size(13)
+      .child(heading)
+      .when(Boolean(this.live.error), (el) => el.child(div().px(16).text_size(12).child(errorLine(t, this.live, "block-error"))))
+      .when(!this.live.error && this.live.ready && !groups.length, (el) => el.child(div().px(16).text_size(12).text_color(t.dim).child("No open collabs of yours.")))
+      .child(v_flex().id("collabs-groups").flex_1().min_h(0).px(8).overflow_y_scrollbar().children(groups));
+  }
+
+  renderInbox() {
+    const t = theme();
+    const now = Date.now();
+    const name = (id) => this.live.name(id);
+    const query = this.filter?.value().trim() ?? "";
+    const pick = (items) => (query ? items.filter((c) => collabMatches(c, query, name)) : items);
+    const { asking, yours, open, others, closed } = Object.fromEntries(
+      ["asking", "yours", "open", "others", "closed"].map((k) => [k, pick(this.view[k])]),
+    );
+
+    const row = (c) => {
+      const waiting = waitingFor(c);
+      const who = [name(c.requester), c.assignees.length ? "→ " + c.assignees.map(name).join(", ") : ""].filter(Boolean).join(" ");
+      const meta = [OPEN.includes(c.status) ? "" : c.status, c.spaceName, who, ago(c.modifiedAt, now)].filter(Boolean).join(" · ");
+      return v_flex()
+        .id(`c-${c.id}`)
+        .px(12)
+        .py(7)
+        .gap(2)
+        .rounded(6)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click(() => {
+          showCollab(c.link);
+          const o = props()?.overlay;
+          if (o) closeOverlay(o);
+        })
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(div().size(8).flex_none().rounded(4).bg(t[STATUS_COLOR[c.status]] ?? t.dim))
+            .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(c.name))
+            .when(c.unread > 0, (el) =>
+              el.child(div().flex_none().px(6).h(18).rounded(5).bg(t.accent + "26").text_size(10.5).font_semibold().text_color(t.accent).flex().items_center().child(`+${c.unread}`)),
+            ),
+        )
+        .child(
+          h_flex()
+            .gap(8)
+            .pl(16)
+            .items_center()
+            .text_size(11.5)
+            .text_color(t.dim)
+            .child(div().flex_1().min_w(0).truncate().child(meta))
+            .when(waiting.length > 0, (el) => el.child(div().flex_none().text_color(t.working).child(`closing, waiting for ${waiting.map(name).join(", ")}`)))
+            .child(
+              div()
+                .id(`any-${c.id}`)
+                .flex_none()
+                .text_color(t.muted)
+                .cursor_pointer()
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  openUrl(c.link);
+                })
+                .child("Any"),
+            )
+            .when(Boolean(c.pr), (el) =>
+              el.child(
+                div()
+                  .id(`pr-${c.id}`)
+                  .flex_none()
+                  .text_color(t.accent)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    openUrl(c.pr);
+                  })
+                  .child(prLabel(c.pr)),
+              ),
+            ),
+        );
+    };
+
+    const section = (title, items, hint) =>
+      v_flex()
+        .gap(2)
+        .child(
+          h_flex()
+            .px(12)
+            .pt(10)
+            .pb(4)
+            .gap(6)
+            .text_size(11)
+            .font_semibold()
+            .text_color(t.dim)
+            .child(title.toUpperCase())
+            .child(div().text_color(t.dim).child(String(items.length))),
+        )
+        .children(items.length ? items.map(row) : [div().px(12).py(4).text_size(12).text_color(t.dim).child(hint)]);
+
+    // Unfiltered, the first three show even when empty (with a hint); a
+    // filter shows only the sections with a match.
+    const sections = [
+      ["Asking you", asking, "Nothing addressed to you."],
+      ["Yours", yours, "No open collabs of yours."],
+      ["Nobody took", open, "No open collab without an assignee."],
+      ["Assigned to others", others, null],
+      ["Closed", closed, null],
+    ].filter(([, items, hint]) => items.length || (!query && hint));
+    const body = this.live.error
+      ? [div().p(16).text_size(13).child(errorLine(t, this.live, "inbox-error"))]
+      : !this.live.ready
+        ? [div().p(16).text_size(13).text_color(t.dim).child("Loading collabs…")]
+        : sections.length
+          ? sections.map(([title, items, hint]) => section(title, items, hint))
+          : [div().p(16).text_size(13).text_color(t.dim).child("No collab matches the filter.")];
+
+    return v_flex()
+      .id("collabs-inbox")
+      .size_full()
+      .bg(t.popover)
+      .child(
+        h_flex()
+          .px(16)
+          .h(44)
+          .flex_none()
+          .items_center()
+          .border_b(1)
+          .border_color(t.border)
+          .child(div().flex_1().text_size(14).font_semibold().text_color(t.foreground).child("All collabs"))
+          .child(
+            div()
+              .id("collabs-close")
+              .px(8)
+              .py(2)
+              .rounded(5)
+              .cursor_pointer()
+              .text_size(12)
+              .text_color(t.muted)
+              .hover((s) => s.bg(t.hover))
+              .on_click(() => {
+                const o = props()?.overlay;
+                if (o) closeOverlay(o);
+              })
+              .child("Close"),
+          ),
+      )
+      .child(
+        div()
+          .px(12)
+          .py(8)
+          .flex_none()
+          .border_b(1)
+          .border_color(t.border)
+          .child(Input.new(this.filter).h(30).px(10).items_center().rounded(6).border(1).border_color(t.input).bg(t.surface).text_color(t.foreground).text_size(12.5)),
+      )
+      .child(v_flex().id("collabs-list").flex_1().min_h(0).overflow_y_scrollbar().pb(12).children(body));
+  }
+}

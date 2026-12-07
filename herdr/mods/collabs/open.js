@@ -1,0 +1,40 @@
+// Opening the mod's dialogs and panes, from any part of it.
+
+import { openOverlay, run, panes, focused, setShared } from "herdr";
+
+export const SHOW_KEY = "collabs.show"; // { tab, link, n }: a tab's collab pane shows link
+
+const sleep = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
+
+export function openJoin(link) {
+  openOverlay({ mod: "collabs", props: { part: "join", link }, kind: "dialog", width: 760, height: 440 });
+}
+
+export function openInbox() {
+  openOverlay({ mod: "collabs", props: { part: "inbox" }, kind: "dialog", width: 680, height: 0.8 });
+}
+
+// Shows a collab in a tab (default: the focused one): in its collab pane
+// when it has one (one pane per tab), else in a new pane beside `at.pane`
+// (default: the focused pane).
+export function showCollab(link, at = null) {
+  const tab = at?.tab ?? focused()?.tab;
+  if (panes().some((p) => p.mod === "collabs" && p.tab === tab)) setShared(SHOW_KEY, { tab, link, n: Date.now() });
+  else run("pane.split", { ...(at?.pane ? { pane: at.pane } : {}), direction: "right", mod: "collabs", props: { part: "pane", collabs: [link], tab } });
+}
+
+// Starts an agent in a new tab (in `space`, else in a new space at
+// `folder`) and opens the collab pane beside it. When the new tab never
+// shows, the pane is left to the collabs block, which adds it once the
+// agent's session names the collab.
+export async function startAgent(cx, { space, folder, argv, task, name, link }) {
+  const before = focused()?.tab;
+  const args = { folder, argv, ...(task ? { task } : {}) };
+  if (space) run("tab.new", { ...args, space: space.id, name });
+  else run("space.new", { ...args, tab: name });
+  for (let i = 0; i < 50 && focused()?.tab === before; i++) await sleep(cx, 100);
+  const tab = focused()?.tab;
+  if (tab === before) return;
+  run("pane.split", { direction: "right", mod: "collabs", props: { part: "pane", collabs: [link], tab } });
+  run("pane.go", { direction: "left" });
+}

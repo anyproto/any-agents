@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Collabs",
+  "palette": [
+    { "title": "Collabs", "command": "mod.open", "args": { "name": "collabs" }, "words": "any agents collab inbox help requests" }
+  ]
+}
