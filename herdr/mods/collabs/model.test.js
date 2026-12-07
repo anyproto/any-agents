@@ -250,3 +250,56 @@ test("agentLabel: the member first, the agent after via", () => {
   assert.deepEqual(agentLabel("Some bot"), { who: "Some bot", via: "" });
   assert.deepEqual(agentLabel(undefined), { who: "", via: "" });
 });
+
+test("joinAgents prefers installed claude, antigravity, codex and falls back", async () => {
+  const { joinAgents } = await import("./model.js");
+  const known = [
+    { key: "pi", installed: true },
+    { key: "antigravity", installed: true },
+    { key: "codex", installed: false },
+    { key: "claude", installed: true },
+  ];
+  assert.deepEqual(joinAgents(known).map((a) => a.key), ["claude", "antigravity"]);
+  assert.deepEqual(joinAgents([{ key: "pi", installed: true }, { key: "claude", installed: false }]).map((a) => a.key), ["pi"]);
+  assert.deepEqual(joinAgents([]), []);
+});
+
+test("parseClaudeCatalog, parseAgyModels, and agentArgv", async () => {
+  const { parseClaudeCatalog, parseAgyModels, agentArgv } = await import("./model.js");
+  assert.deepEqual(
+    parseClaudeCatalog({
+      catalog: {
+        config: {
+          models: [
+            { id: "claude-opus-5-5", name: "Opus 5.5", section: "main" },
+            { id: "claude-fable-5-2", name: "Fable 5.2", section: "main" },
+            { id: "claude-opus-4-6", name: "Opus 4.6", section: "overflow" },
+          ],
+        },
+      },
+    }),
+    [
+      { id: "claude-opus-5-5", label: "Opus 5.5" },
+      { id: "claude-fable-5-2", label: "Fable 5.2" },
+    ],
+  );
+  assert.deepEqual(parseClaudeCatalog(null), []);
+
+  assert.deepEqual(
+    parseAgyModels(
+      "Fetching available models...\n" +
+        "gemini-4-neon-high\tGemini 4 Neon (High)\n" +
+        "claude-opus-5-5-high   Claude Opus 5.5 (High)\n" +
+        "gemini-4-neon-high\tDuplicate\n",
+    ),
+    [
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+      { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+    ],
+  );
+  assert.deepEqual(parseAgyModels(""), []);
+
+  assert.deepEqual(agentArgv(["agy"], ""), ["agy"]);
+  assert.deepEqual(agentArgv(["agy"], "gemini-4-neon-high"), ["agy", "--model", "gemini-4-neon-high"]);
+  assert.deepEqual(agentArgv(["claude"], "claude-opus-5-5"), ["claude", "--model", "claude-opus-5-5"]);
+});

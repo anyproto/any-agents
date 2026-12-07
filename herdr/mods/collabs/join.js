@@ -8,16 +8,72 @@
 // the selected one. The agent starts with a first message that tells it to
 // join, and the collab pane opens next to it.
 
+import * as fs from "fs/promises";
 import { div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, theme, checking, exec, spaces, panes, closeOverlay, knownAgents, pickFolder, home, shared, setShared, settings } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, parseLink, prRepo, repoNameFromUrl, shortTitle, joinMessage, scratchName, tilde } from "./model.js";
+import {
+  decodeCollab,
+  decodeSession,
+  parseLink,
+  prRepo,
+  repoNameFromUrl,
+  shortTitle,
+  joinMessage,
+  scratchName,
+  tilde,
+  joinAgents,
+  DEFAULT_CLAUDE_MODELS,
+  parseClaudeCatalog,
+  parseAgyModels,
+  agentArgv,
+} from "./model.js";
 import { rowQuery } from "./queries.js";
 import { startAgent } from "./open.js";
 
 const FOLDERS_KEY = "collabs.folders"; // repo → folder picked last
 const AGENT_KEY = "collabs.agent"; // program key picked last
+const MODELS_KEY = "collabs.models"; // agent key → model id picked last ("" = default)
+const MODEL_LIST_KEY = "collabs.modelList"; // agent key → cached [{ id, label }]
+
+async function loadClaudeModels() {
+  const dir = `${home()}/.claude/cache/model-catalog`;
+  try {
+    const names = (await fs.readdir(dir)).filter((n) => n.endsWith("-cc.json") && !n.endsWith(".badges.json"));
+    let newest = null;
+    for (const name of names) {
+      try {
+        const data = JSON.parse(await fs.readFile(`${dir}/${name}`, "utf8"));
+        const at = Number(data?.fetchedAt) || 0;
+        if (!newest || at >= newest.at) newest = { at, data };
+      } catch {
+        // ignore unreadable catalog entry
+      }
+    }
+    const parsed = parseClaudeCatalog(newest?.data);
+    if (parsed.length) return parsed;
+  } catch {
+    // no cached catalog yet
+  }
+  return DEFAULT_CLAUDE_MODELS;
+}
+
+async function loadAgentModels(agent) {
+  if (!agent) return [];
+  if (agent.key === "claude") return loadClaudeModels();
+  if (agent.key === "antigravity") {
+    try {
+      const bin = agent.run?.[0] || "agy";
+      const r = await exec(bin, ["models"], { timeout: 15000 });
+      if (r.code === 0) return parseAgyModels(r.stdout);
+    } catch {
+      // agy models unavailable
+    }
+    return [];
+  }
+  return [];
+}
 
 async function git(cwd, args) {
   try {
@@ -56,6 +112,12 @@ export class Join {
     this.at = 0;
     this.agents = [];
     this.agent = null;
+    this.modelsByAgent = { ...(shared(MODEL_LIST_KEY) ?? {}) };
+    this.pickedModels = { ...(shared(MODELS_KEY) ?? {}) };
+    this.loadingModels = new Set();
+    this.modelOpen = false;
+    this.modelAt = 0;
+    this.modelScroll = ScrollHandle.new();
     this.status = "Looking for folders…";
     this.busy = false;
     this.collab = null;
@@ -65,15 +127,81 @@ export class Join {
     this.live.start(cx, (cx) => cx.notify(), { collabs: false, sessions: false, connected: (cx) => this.load(cx) });
     cx.spawn(async (cx) => {
       try {
-        const all = (await knownAgents()).filter((a) => a.installed);
-        const preferred = all.filter((a) => a.key === "claude" || a.key === "codex");
-        this.agents = preferred.length ? preferred : all;
+        const all = await knownAgents();
+        this.agents = joinAgents(all);
         this.agent = this.agents.find((a) => a.key === shared(AGENT_KEY)) ?? this.agents[0] ?? null;
+        for (const a of this.agents) this.refreshModels(cx, a);
       } catch {
         this.agents = [];
       }
       cx.notify();
     });
+  }
+
+  refreshModels(cx, agent) {
+    if (!agent || this.loadingModels.has(agent.key)) return;
+    this.loadingModels.add(agent.key);
+    cx.spawn(async (cx) => {
+      try {
+        const list = await loadAgentModels(agent);
+        if (list.length) {
+          this.modelsByAgent = { ...this.modelsByAgent, [agent.key]: list };
+          setShared(MODEL_LIST_KEY, { ...(shared(MODEL_LIST_KEY) ?? {}), [agent.key]: list });
+        }
+      } finally {
+        this.loadingModels.delete(agent.key);
+        cx.notify();
+      }
+    });
+  }
+
+  selectedModel(agent = this.agent) {
+    return agent ? (this.pickedModels[agent.key] ?? "") : "";
+  }
+
+  modelOptions(agent = this.agent) {
+    if (!agent) return [];
+    const base = this.modelsByAgent[agent.key] ?? (agent.key === "claude" ? DEFAULT_CLAUDE_MODELS : []);
+    const opts = [{ id: "", label: "Default" }, ...base];
+    const cur = this.selectedModel(agent);
+    if (cur && !opts.some((o) => o.id === cur)) opts.push({ id: cur, label: cur });
+    return opts;
+  }
+
+  modelLabel(agent = this.agent) {
+    const cur = this.selectedModel(agent);
+    return this.modelOptions(agent).find((o) => o.id === cur)?.label ?? (cur || "Default");
+  }
+
+  selectAgent(agent, cx) {
+    this.agent = agent;
+    this.modelOpen = false;
+    setShared(AGENT_KEY, agent.key);
+    if (!this.modelsByAgent[agent.key]?.length) this.refreshModels(cx, agent);
+    this.handle.focus();
+    cx.notify();
+  }
+
+  selectModel(id, cx) {
+    if (!this.agent) return;
+    this.pickedModels = { ...this.pickedModels, [this.agent.key]: id };
+    setShared(MODELS_KEY, this.pickedModels);
+    this.modelOpen = false;
+    this.handle.focus();
+    cx.notify();
+  }
+
+  toggleModelMenu(cx) {
+    if (!this.agent || this.busy) return;
+    this.modelOpen = !this.modelOpen;
+    if (this.modelOpen) {
+      const opts = this.modelOptions(this.agent);
+      const cur = this.selectedModel(this.agent);
+      this.modelAt = Math.max(0, opts.findIndex((o) => o.id === cur));
+      this.modelScroll.scroll_to_item(this.modelAt);
+    }
+    this.handle.focus();
+    cx.notify();
   }
 
   load(cx) {
@@ -197,6 +325,25 @@ export class Join {
 
   key(e, cx) {
     if (this.busy) return;
+    if (this.modelOpen) {
+      const opts = this.modelOptions(this.agent);
+      if (e.key === "down" || e.key === "up") {
+        if (opts.length) {
+          this.modelAt = (this.modelAt + (e.key === "down" ? 1 : -1) + opts.length) % opts.length;
+          this.modelScroll.scroll_to_item(this.modelAt);
+        }
+        cx.stop_propagation();
+        cx.notify();
+      } else if (e.key === "enter") {
+        cx.stop_propagation();
+        this.selectModel(opts[this.modelAt]?.id ?? "", cx);
+      } else if (e.key === "escape") {
+        this.modelOpen = false;
+        cx.stop_propagation();
+        cx.notify();
+      }
+      return;
+    }
     if (e.key === "down" || e.key === "up") {
       this.move(e.key === "down" ? 1 : -1);
       cx.notify();
@@ -208,6 +355,7 @@ export class Join {
     const c = this.collab;
     if (!item || item.disabled || !c || !this.agent || this.busy) return;
     this.busy = true;
+    this.modelOpen = false;
     cx.spawn(async (cx) => {
       try {
         const folder = await this.prepare(item, cx);
@@ -217,13 +365,15 @@ export class Join {
           cx.notify();
           return;
         }
+        const model = this.selectedModel();
         setShared(AGENT_KEY, this.agent.key);
+        setShared(MODELS_KEY, this.pickedModels);
         this.status = "Starting the agent…";
         cx.notify();
         await startAgent(cx, {
           space: item.kind === "folder" ? item.space : null,
           folder,
-          argv: this.agent.run,
+          argv: agentArgv(this.agent.run, model),
           task: joinMessage(c),
           name: shortTitle(c.name),
           link: c.link,
@@ -293,6 +443,7 @@ export class Join {
     const agentButton = (a) =>
       div()
         .id(`agent-${a.key}`)
+        .flex_none()
         .px(10)
         .py(3)
         .rounded(5)
@@ -301,13 +452,34 @@ export class Join {
         .bg(this.agent?.key === a.key ? t.selected : t.raised)
         .text_color(t.foreground)
         .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => {
-          this.agent = a;
-          cx.notify();
-        })
+        .on_click((_e, cx) => this.selectAgent(a, cx))
         .child(a.name);
+    const curModel = this.selectedModel();
+    const opts = this.modelOptions();
+    const loadingModels = Boolean(this.agent && this.loadingModels.has(this.agent.key) && !(this.modelsByAgent[this.agent.key]?.length));
+    const modelOption = (opt, i) =>
+      h_flex()
+        .id(`model-opt-${i}`)
+        .h(28)
+        .flex_none()
+        .px(10)
+        .gap(8)
+        .rounded(5)
+        .items_center()
+        .cursor_pointer()
+        .when(i === this.modelAt, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover))
+        .tooltip(opt.id || "Use the agent's default model")
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.selectModel(opt.id, cx);
+        })
+        .child(div().w(12).flex_none().text_size(11.5).text_color(t.accent).child(opt.id === curModel ? "✓" : ""))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(opt.label));
+    const menuH = Math.min(260, opts.length * 29 + 10);
     return v_flex()
       .id("collab-join")
+      .relative()
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .size_full()
@@ -325,17 +497,100 @@ export class Join {
       )
       .child(v_flex().id("join-list").flex_1().overflow_y_scrollbar().p(6).gap(2).children(this.items.map(row)))
       .child(
-        h_flex()
+        v_flex()
+          .flex_none()
           .px(16)
           .py(10)
-          .gap(8)
-          .items_center()
+          .gap(6)
           .border_t(1)
           .border_color(t.border)
-          .child(div().text_size(12).text_color(t.muted).child("Agent"))
-          .children(this.agents.map(agentButton))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(this.status.startsWith("Could") ? t.blocked : t.dim).child(this.status))
-          .child(div().text_size(11.5).text_color(t.dim).child("↑↓ pick · Enter joins · Esc closes")),
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(div().flex_none().text_size(12).text_color(t.muted).child("Agent"))
+              .children(this.agents.map(agentButton))
+              .when(Boolean(this.agent), (el) =>
+                el
+                  .child(div().flex_none().w(1).h(14).mx(2).bg(t.border))
+                  .child(div().flex_none().text_size(12).text_color(t.muted).child("Model"))
+                  .child(
+                    h_flex()
+                      .id("join-model-btn")
+                      .px(10)
+                      .py(3)
+                      .gap(6)
+                      .max_w(260)
+                      .rounded(5)
+                      .items_center()
+                      .text_size(12)
+                      .cursor_pointer()
+                      .bg(this.modelOpen ? t.selected : t.raised)
+                      .text_color(t.foreground)
+                      .hover((s) => s.bg(t.hover))
+                      .tooltip(curModel || "Use the agent's default model")
+                      .on_click((_e, cx) => this.toggleModelMenu(cx))
+                      .child(div().min_w(0).truncate().child(this.modelLabel()))
+                      .child(div().flex_none().text_size(10).text_color(t.muted).child(this.modelOpen ? "▴" : "▾")),
+                  )
+                  .when(loadingModels, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("loading…"))),
+              )
+              .child(div().flex_1()),
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(this.status.startsWith("Could") ? t.blocked : t.dim).child(this.status))
+              .child(
+                div()
+                  .flex_none()
+                  .text_size(11.5)
+                  .text_color(t.dim)
+                  .child(this.modelOpen ? "↑↓ model · Enter picks · Esc back" : "↑↓ pick · Enter joins · Esc closes"),
+              ),
+          ),
+      )
+      .when(this.modelOpen && Boolean(this.agent), (el) =>
+        el
+          .child(
+            div()
+              .id("model-backdrop")
+              .absolute()
+              .top(0)
+              .left(0)
+              .size_full()
+              .on_mouse_down("left", (_e, cx) => {
+                this.modelOpen = false;
+                cx.notify();
+              }),
+          )
+          .child(
+            div()
+              .id("model-menu")
+              .absolute()
+              .bottom(68)
+              .left(240)
+              .w(340)
+              .h(menuH)
+              .rounded(8)
+              .bg(t.popover)
+              .border(1)
+              .border_color(t.border)
+              .shadow_lg()
+              .overflow_hidden()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(
+                v_flex()
+                  .id("model-menu-list")
+                  .size_full()
+                  .overflow_y_scrollbar()
+                  .track_scroll(this.modelScroll)
+                  .p(4)
+                  .gap(1)
+                  .children(opts.map(modelOption)),
+              ),
+          ),
       );
   }
 }

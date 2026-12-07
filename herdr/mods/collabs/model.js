@@ -335,3 +335,58 @@ export function spaceFor(spaces, cwd, home) {
       .sort((a, b) => b.folder.length - a.folder.length)[0] ?? null
   );
 }
+
+// Agents offered by the Join dialog: the installed any-agents tools in
+// preferred order, falling back to any installed agent.
+export const JOIN_AGENTS = ["claude", "antigravity", "codex"];
+
+export function joinAgents(known) {
+  const installed = (known ?? []).filter((a) => a?.installed);
+  const preferred = JOIN_AGENTS.map((k) => installed.find((a) => a.key === k)).filter(Boolean);
+  return preferred.length ? preferred : installed;
+}
+
+export const DEFAULT_CLAUDE_MODELS = [
+  { id: "opus", label: "Opus" },
+  { id: "sonnet", label: "Sonnet" },
+  { id: "haiku", label: "Haiku" },
+];
+
+// Models from ~/.claude/cache/model-catalog/*-cc.json (main section first,
+// else every listed model).
+export function parseClaudeCatalog(data) {
+  const models = data?.catalog?.config?.models;
+  if (!Array.isArray(models) || !models.length) return [];
+  const main = models.filter((m) => m?.id && m.section === "main");
+  const picked = main.length ? main : models.filter((m) => m?.id);
+  const seen = new Set();
+  const out = [];
+  for (const m of picked) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    out.push({ id: m.id, label: m.name || m.short_name || m.id });
+  }
+  return out;
+}
+
+// Models from `agy models` stdout: "<id>\t<label>" or "<id>  <label>" per line.
+export function parseAgyModels(stdout) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of (stdout ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^([a-z0-9][a-z0-9._-]*)(?:\t+|\s{2,})(.+)$/i.exec(line);
+    if (!m || seen.has(m[1])) continue;
+    seen.add(m[1]);
+    out.push({ id: m[1], label: m[2].trim() });
+  }
+  return out;
+}
+
+// Command argv to start an agent, adding `--model <id>` when a model is chosen.
+export function agentArgv(run, model) {
+  const base = Array.isArray(run) ? [...run] : [];
+  const m = (model ?? "").trim();
+  return m ? [...base, "--model", m] : base;
+}

@@ -7,7 +7,7 @@ export const SHOW_KEY = "collabs.show"; // { tab, link, n }: a tab's collab pane
 const sleep = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
 
 export function openJoin(link) {
-  openOverlay({ mod: "collabs", props: { part: "join", link }, kind: "dialog", width: 760, height: 440 });
+  openOverlay({ mod: "collabs", props: { part: "join", link }, kind: "dialog", width: 760, height: 460 });
 }
 
 export function openInbox() {
