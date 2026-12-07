@@ -331,8 +331,11 @@ export class Pane {
     else this.below += fresh;
   }
 
+  // Scrolls to the end marker after the last message: GPUI reveals a child
+  // taller than the chat from its top, so a long last message would stop
+  // the scroll at its start.
   toEnd() {
-    this.scroll.scroll_to_item(Math.max(0, this.messages.size - 1));
+    this.scroll.scroll_to_item(Math.max(1, this.messages.size));
     this.end = true;
     this.below = 0;
   }
@@ -692,7 +695,9 @@ export class Pane {
                 );
             })
           : [div().text_size(12).text_color(t.dim).child("No messages yet.")],
-      );
+      )
+      // The end marker toEnd scrolls to: the child after the last message.
+      .child(div().id("chat-end").flex_none().w_full().h(0));
   }
 
   // The round button over the chat's bottom right corner while it is
