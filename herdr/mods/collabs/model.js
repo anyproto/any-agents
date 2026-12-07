@@ -390,3 +390,12 @@ export function agentArgv(run, model) {
   const m = (model ?? "").trim();
   return m ? [...base, "--model", m] : base;
 }
+
+// Launch `{ argv, task }` for herdr's `tab.new` / `space.new`.
+// `agy` rejects positional prompts and requires `-i` (`--prompt-interactive`),
+// so antigravity gets the initial message in `argv` instead of `task`.
+export function agentLaunch(agentKey, run, { model = "", task = "" } = {}) {
+  const argv = agentArgv(run, model);
+  if (agentKey === "antigravity" && task) return { argv: [...argv, "-i", task], task: "" };
+  return { argv, task };
+}

@@ -27,7 +27,7 @@ import {
   DEFAULT_CLAUDE_MODELS,
   parseClaudeCatalog,
   parseAgyModels,
-  agentArgv,
+  agentLaunch,
 } from "./model.js";
 import { rowQuery } from "./queries.js";
 import { startAgent } from "./open.js";
@@ -370,11 +370,12 @@ export class Join {
         setShared(MODELS_KEY, this.pickedModels);
         this.status = "Starting the agent…";
         cx.notify();
+        const launch = agentLaunch(this.agent.key, this.agent.run, { model, task: joinMessage(c) });
         await startAgent(cx, {
           space: item.kind === "folder" ? item.space : null,
           folder,
-          argv: agentArgv(this.agent.run, model),
-          task: joinMessage(c),
+          argv: launch.argv,
+          task: launch.task,
           name: shortTitle(c.name),
           link: c.link,
         });

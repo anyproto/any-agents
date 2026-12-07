@@ -264,8 +264,8 @@ test("joinAgents prefers installed claude, antigravity, codex and falls back", a
   assert.deepEqual(joinAgents([]), []);
 });
 
-test("parseClaudeCatalog, parseAgyModels, and agentArgv", async () => {
-  const { parseClaudeCatalog, parseAgyModels, agentArgv } = await import("./model.js");
+test("parseClaudeCatalog, parseAgyModels, agentArgv, and agentLaunch", async () => {
+  const { parseClaudeCatalog, parseAgyModels, agentArgv, agentLaunch } = await import("./model.js");
   assert.deepEqual(
     parseClaudeCatalog({
       catalog: {
@@ -302,4 +302,17 @@ test("parseClaudeCatalog, parseAgyModels, and agentArgv", async () => {
   assert.deepEqual(agentArgv(["agy"], ""), ["agy"]);
   assert.deepEqual(agentArgv(["agy"], "gemini-4-neon-high"), ["agy", "--model", "gemini-4-neon-high"]);
   assert.deepEqual(agentArgv(["claude"], "claude-opus-5-5"), ["claude", "--model", "claude-opus-5-5"]);
+
+  assert.deepEqual(agentLaunch("antigravity", ["agy"], { model: "gemini-4-neon-high", task: "Join collab L" }), {
+    argv: ["agy", "--model", "gemini-4-neon-high", "-i", "Join collab L"],
+    task: "",
+  });
+  assert.deepEqual(agentLaunch("antigravity", ["agy"], { task: "Join collab L" }), {
+    argv: ["agy", "-i", "Join collab L"],
+    task: "",
+  });
+  assert.deepEqual(agentLaunch("claude", ["claude"], { model: "claude-opus-5-5", task: "Join collab L" }), {
+    argv: ["claude", "--model", "claude-opus-5-5"],
+    task: "Join collab L",
+  });
 });
