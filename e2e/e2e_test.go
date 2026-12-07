@@ -1664,7 +1664,7 @@ func testCollabSpace(t *testing.T) {
 		out, _ = runCLI(t, runOpts{sid: sidA}, "collab", "list", "--space", teamName, "--mine")
 		mustContain(t, out, "E2E Help Request", "collab list --mine")
 		// a human steers from the app (no agent envelope) before the join:
-		// joining keeps the session's cursor, so the message still arrives
+		// joining keeps the session's seen set, so the message still arrives
 		humanSay := func(text string) {
 			apiPost(t, "/v1/spaces/"+teamId+"/objects/"+collabId+"/chat/messages", map[string]any{"text": text}, nil)
 		}

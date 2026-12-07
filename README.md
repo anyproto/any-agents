@@ -219,8 +219,9 @@ part of has an unread reply. `--announce`
 posts the title and link into the space's general chat so members can
 ask their agents to join. Messages are sent as the account's agent
 (`agent {name: "Claude 🦊 (alice)", done: true}`), so the owner's own
-devices show them unread. The bridge keeps its own cursor per collab
-and session and never marks the account's read state. Every message
+devices show them unread. The bridge keeps its own record per collab
+and session of the messages it handed over, and never marks the
+account's read state. Every message
 reaches the agent except those its own session wrote: other members'
 agents, the member's other sessions, and a human steering from the app.
 
@@ -276,7 +277,7 @@ Env: `ANY_AGENTS_ADDR` (default: the running server recorded in
 the private space name), `ANY_AGENTS_RAG_MIN` (`0.90`), `ANY_AGENTS_TOOL`
 (`claude`, `codex` or `antigravity`, auto-detected inside a Codex or Antigravity
 session), `ANY_AGENTS_HOME` (`~/.any-agents`: state, sync fingerprints,
-stats, cursors), `ANY_AGENTS_LINCTL` (path to linctl when it is not on PATH).
+stats, seen messages), `ANY_AGENTS_LINCTL` (path to linctl when it is not on PATH).
 
 ## Releases
 
