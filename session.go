@@ -18,21 +18,37 @@ import (
 // share` copies the page into a collab space.
 
 func sessionById(c *Client, sp *Space, sid string) map[string]any {
+	row, _ := lookupSession(c, sp, sid)
+	return row
+}
+
+// lookupSession is sessionById that tells a failed lookup (an error) from
+// a session without a page (nil, nil).
+func lookupSession(c *Client, sp *Space, sid string) (map[string]any, error) {
 	// The session page's own id or link (what the session-start context
 	// prints) names it as well as the harness session id.
 	if strings.HasPrefix(sid, "any://") || strings.HasPrefix(sid, "bafy") {
 		row, err := c.GetObject(sp.Id, parseObjectId(sid))
-		if err != nil || !sp.isA(row, "session") {
-			return nil
+		if isCode(err, "object.not_found") || isCode(err, "object.deleted") {
+			return nil, nil
 		}
-		return row
+		if err != nil {
+			return nil, err
+		}
+		if !sp.isA(row, "session") {
+			return nil, nil
+		}
+		return row, nil
 	}
 	rows, err := c.QueryObjects(sp.Id, Query{
 		Filter: bundleFilter(sp, "session", map[string]any{propPath(sp, "session", "sessionId"): sid}), Limit: 1})
-	if err != nil || len(rows) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return rows[0]
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return rows[0], nil
 }
 
 // sessionStart creates or resumes the session object and returns the
@@ -141,9 +157,9 @@ func readMemoryIndex(memDir string) string {
 // user continues the same conversation on a later turn.
 func sessionReopen(c *Client, st *State, sessionId string) error {
 	sp := st.private()
-	row := sessionById(c, sp, sessionId)
-	if row == nil {
-		return nil
+	row, err := lookupSession(c, sp, sessionId)
+	if err != nil || row == nil {
+		return err
 	}
 	objectId, _ := row["id"].(string)
 	vals := map[string]any{"status": []string{"active"}}
