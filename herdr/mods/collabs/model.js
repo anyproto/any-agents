@@ -219,6 +219,13 @@ export function reactionsOf(m) {
   return out.map(({ emoji, by }) => ({ emoji, by }));
 }
 
+// An agent's label, "Claude 🐪 (Alex)", as { who: "Alex", via: "Claude 🐪" };
+// a label of another shape is all who.
+export function agentLabel(name) {
+  const m = /^([^()]+?)\s*\(([^()]+)\)\s*$/.exec(name ?? "");
+  return m ? { who: m[2].trim(), via: m[1].trim() } : { who: name ?? "", via: "" };
+}
+
 // "Seen by 🐪 Sam · 🐱 Alex" for reactionsOf's list.
 export const seenBy = (reactions, name) => "Seen by " + reactions.map((r) => `${r.emoji} ${r.by.map(name).join(", ")}`).join(" · ");
 

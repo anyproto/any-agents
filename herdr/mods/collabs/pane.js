@@ -11,7 +11,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, shortTitle, spaceFor, toolName, tilde } from "./model.js";
+import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, shortTitle, spaceFor, toolName, tilde } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
 import { openJoin, startAgent, SHOW_KEY } from "./open.js";
 import { findResumable } from "./resume.js";
@@ -44,6 +44,10 @@ const END_SLACK = 16;
 // After the user sends, the chat follows their message even if they had
 // scrolled up, for this long.
 const SENT_FOLLOW = 5000;
+
+// A text color a little softer than c: c at 70%, or the theme's dim when c
+// is not a plain #rrggbb.
+const soften = (c, t) => (/^#[0-9a-f]{6}$/i.test(c ?? "") ? c + "b3" : t.dim);
 
 function openUrl(url) {
   if (!url) return;
@@ -646,7 +650,8 @@ export class Pane {
           ? msgs.map((m) => {
               const human = !m.agent?.name;
               const mine = m.creator === this.live.me;
-              const who = m.agent?.name || (mine ? "You" : this.live.name(m.creator));
+              // "Roma via Claude 🐪": the member first, the agent after.
+              const { who, via } = human ? { who: mine ? "You" : this.live.name(m.creator), via: "" } : agentLabel(m.agent.name);
               const at = m.createdAt?.$date ? Date.parse(m.createdAt.$date) : 0;
               const rx = reactionsOf(m);
               return v_flex()
@@ -660,6 +665,7 @@ export class Pane {
                     .gap(6)
                     .text_size(11.5)
                     .child(div().font_semibold().text_color(human ? t.accent : t.muted).child(who))
+                    .when(Boolean(via), (el) => el.child(div().ml(-2).text_color(soften(t.muted, t)).child(`via ${via}`)))
                     .child(div().text_color(t.dim).child(ago(at, now)))
                     .when(Boolean(m.unread), (el) => el.child(div().text_color(t.working).child("new")))
                     .when(rx.length > 0, (el) =>

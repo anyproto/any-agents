@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -241,4 +241,12 @@ test("reactionsOf: every emoji someone reacted with, the first one first", () =>
   assert.deepEqual(reactionsOf({ reactions: null }), []);
   const names = { A: "Alex", B: "Sam" };
   assert.equal(seenBy(reactionsOf(m), (id) => names[id] ?? id), "Seen by 🐪 Sam, C · 🐱 Alex · 👍 Alex");
+});
+
+test("agentLabel: the member first, the agent after via", () => {
+  assert.deepEqual(agentLabel("Claude 🐪 (Alex)"), { who: "Alex", via: "Claude 🐪" });
+  assert.deepEqual(agentLabel("Antigravity 🐱 (Sam Lee)"), { who: "Sam Lee", via: "Antigravity 🐱" });
+  assert.deepEqual(agentLabel("Codex (a (b) c)"), { who: "Codex (a (b) c)", via: "" });
+  assert.deepEqual(agentLabel("Some bot"), { who: "Some bot", via: "" });
+  assert.deepEqual(agentLabel(undefined), { who: "", via: "" });
 });
