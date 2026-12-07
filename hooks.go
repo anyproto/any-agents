@@ -39,9 +39,9 @@ func hookSessionStart(tool Tool) {
 	sp := st.private()
 	bumpStat("sessions", 1)
 	defer flushStats(c, sp)
-	if tool.Name() == "antigravity" {
-		flushPendingTranscripts(c, sp, in.SessionId)
-	}
+	// Every tool's SessionEnd leaves an ended marker, so every start prunes
+	// the old ones (and uploads what is left of Antigravity transcripts).
+	flushPendingTranscripts(c, sp, in.SessionId)
 	shared := pullSharedMemory(c, st, in.Cwd)
 	if n, err := pullMemory(c, sp, in.Cwd, false, shared); err != nil {
 		recordErrorStat("pull", err)
@@ -80,7 +80,7 @@ func finishSession(c *Client, st *State, in *hookInput) {
 	sp := st.private()
 	defer flushStats(c, sp)
 	if in.SessionId != "" {
-		if _, err := sessionEnd(c, st, in.SessionId); err != nil {
+		if err := endSession(c, st, in.SessionId); err != nil {
 			recordErrorStat("session end", err)
 		}
 		// A missing transcript is normal (cleared or instantly-exited
@@ -240,10 +240,8 @@ func hookPrompt(tool Tool) {
 		return
 	}
 	c := hookClient()
-	if in.SessionId != "" && consumeEndedMarker(in.SessionId) {
-		if err := sessionReopen(c, st, in.SessionId); err != nil {
-			recordErrorStat("session reopen", err)
-		}
+	if err := reopenIfEnded(c, st, in.SessionId); err != nil {
+		recordErrorStat("session reopen", err)
 	}
 	if err := syncSessionTerminal(c, st, in.SessionId); err != nil {
 		recordErrorStat("session terminal", err)
@@ -590,6 +588,43 @@ func clearEndedMarker(sessionId string) {
 		return
 	}
 	_ = os.Remove(endedMarkerPath(sessionId))
+}
+
+// endSession marks the session's page ended and leaves the ended marker:
+// another copy of the same session may still be running (the conversation
+// resumed in a second terminal before this one closed), and its next
+// prompt reopens the page.
+func endSession(c *Client, st *State, sessionId string) error {
+	if _, err := sessionEnd(c, st, sessionId); err != nil {
+		return err
+	}
+	markEnded(sessionId)
+	return nil
+}
+
+// markEnded sets the session's ended marker, keeping its upload state.
+func markEnded(sessionId string) {
+	es := loadEndedSession(sessionId)
+	if es == nil {
+		es = &endedSession{SessionId: sessionId}
+	}
+	es.Ended = true
+	saveEndedSession(es)
+}
+
+// reopenIfEnded marks the page active again when the session was marked
+// ended on this machine since its last prompt: an idle Antigravity Stop,
+// or another copy of the session that closed. A reopen that fails puts the
+// marker back, so the next prompt tries again.
+func reopenIfEnded(c *Client, st *State, sessionId string) error {
+	if sessionId == "" || !consumeEndedMarker(sessionId) {
+		return nil
+	}
+	if err := sessionReopen(c, st, sessionId); err != nil {
+		markEnded(sessionId)
+		return err
+	}
+	return nil
 }
 
 // consumeEndedMarker flips Ended from true to false while keeping
