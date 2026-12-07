@@ -8,7 +8,7 @@ import (
 )
 
 func TestSchema(t *testing.T) {
-	drafts := bundleDrafts()
+	drafts := bundleDrafts(kindPrivate)
 	if len(drafts) != len(bundleNames) {
 		t.Fatalf("%d drafts for %d bundle names", len(drafts), len(bundleNames))
 	}
@@ -34,7 +34,7 @@ func TestSchema(t *testing.T) {
 	// Drafts are the caller's to change.
 	drafts["app"].RootProperties["miniapp"].(map[string]any)["bundle"] = "changed"
 	drafts["session"].Properties[2].XFormat["relation"].(map[string]any)["targetTypes"].([]string)[0] = "changed"
-	if b, _ := json.Marshal(bundleDrafts()); strings.Contains(string(b), "changed") {
+	if b, _ := json.Marshal(bundleDrafts(kindPrivate)); strings.Contains(string(b), "changed") {
 		t.Error("a change to one draft reached the next bundleDrafts call")
 	}
 }

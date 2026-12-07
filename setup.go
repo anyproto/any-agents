@@ -181,7 +181,7 @@ func ensureUsecases(c *Client, sp *Space) error {
 // propId and part storage collections for each. Collab is skipped on a
 // server that still reserves the chat module.
 func ensureBundles(c *Client, sp *Space) (complete bool, err error) {
-	drafts := bundleDrafts()
+	drafts := bundleDrafts(sp.Kind)
 	waited := false
 	complete = true
 	for _, name := range bundleNames {

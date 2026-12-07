@@ -17,10 +17,13 @@
 # - properties: one `xKey: {...}` per line; xFormat.pos follows list
 #   order. type sets kind and xFormat.type: text, longtext, url
 #   (string); datetime, date (datetime); checkbox (boolean); number;
-#   choice, relation, member (array). index sets meta.index, "none" or
-#   "basic"; relation and member default to "none". to lists the xKeys
+#   choice, relation, member, links (array). links is an array of
+#   any:// references of any shape, global links into other spaces
+#   included, marked for the link index (xFormat.links). index sets meta.index, "none" or
+#   "basic"; relation, member and links default to "none". to lists the xKeys
 #   a relation targets. hideEmpty shows the row only when it has a
-#   value (an any-ui vendor key).
+#   value (an any-ui vendor key). private keeps the property out of
+#   collab spaces: only the private space's bundle gets it.
 # - choices.<xKey>: a choice property's options, in display order.
 # - parts: "body" (the editor body a page has) and "chat", in order.
 #   A collection has no parts, records or layout.
@@ -154,6 +157,8 @@ session:
         - cwd: {name: "Working directory", type: "text", index: "none", hideEmpty: true}
         - sharedTo: {name: "Shared to", type: "url", index: "none", hideEmpty: true}
         - sharedFrom: {name: "Shared from", type: "url", index: "none", hideEmpty: true}
+        - terminal: {name: "Terminal", type: "text", index: "none", hideEmpty: true, private: true}
+        - collabs: {name: "Collabs", type: "links", index: "none", hideEmpty: true, private: true}
     choices.status:
         - active: {name: "Active", color: "green"}
         - ended: {name: "Ended", color: "grey"}

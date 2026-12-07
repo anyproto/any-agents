@@ -171,13 +171,20 @@ func cmdCollab(args []string) {
 		if !sp.has("collab") {
 			fatal(fmt.Errorf("collabs are off in %s on this machine — run `any-agents install` (after updating the any server if it predates chat on user types)", sp.Name))
 		}
+		// The session page lists the collabs the session took part in (not
+		// the ones it only read with show): a wait once its id is the full
+		// one, before it blocks; the other commands once they succeeded.
 		engage := func(full string) {
 			id = full
 			warnHeldElsewhere(id)
 			markEngaged(id)
+			if wait {
+				noteSessionCollab(c, st, sp, id, currentSessionId())
+			}
 		}
 		if !wait {
 			engage(id)
+			defer noteSessionCollab(c, st, sp, id, currentSessionId())
 		}
 		switch args[0] {
 		case "join":
@@ -355,6 +362,7 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 	if ci.sessionId != "" {
 		_ = c.MarkdownAppend(sp.st.private().Id, ci.sessionId, fmt.Sprintf("\nOpened collab [%s](%s) in %s.\n", name, globalLink(sp.Id, id), sp.Name))
 	}
+	noteSessionCollab(c, st, sp, id, ci.sid)
 	markSeen(id, currentSessionId(), seenSet{})
 	markEngaged(id)
 	_ = renderStatusPage(c, sp)
@@ -585,6 +593,7 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 		return err
 	}
 	fmt.Printf("%s  joined\n", globalLink(sp.Id, id))
+	noteSessionJoin(c, st, sp, id, nameOf(row))
 	if read && sid != "" {
 		// What the session read before joining gets its receipt now.
 		qc := quickClient(c)

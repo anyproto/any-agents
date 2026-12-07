@@ -17,7 +17,7 @@ import (
 
 const (
 	version      = "0.5.1"
-	setupVersion = 8 // bump to force a full re-ensure on every machine
+	setupVersion = 9 // bump to force a full re-ensure on every machine
 
 	// pageType is any's built-in document type every collection member has.
 	pageType = "page"
@@ -81,6 +81,7 @@ type propSpec struct {
 	Name, Type, Index   string
 	To                  []string
 	Multiple, HideEmpty bool
+	Private             bool // the private space only, never a collab space
 }
 
 type optionSpec struct{ Name, Color string }
@@ -103,6 +104,10 @@ var propKinds = map[string]string{
 	"text": "string", "longtext": "string", "url": "string",
 	"datetime": "datetime", "date": "datetime", "checkbox": "boolean", "number": "number",
 	"choice": "array", "relation": "array", "member": "array",
+	// links is this tool's slug for an array of any:// references of any
+	// shape: any checks no values of a slug it does not know, and the
+	// links marker puts each value into the link index.
+	"links": "array",
 }
 
 var fieldKinds = []string{"string", "number", "boolean", "array", "object", "datetime"}
@@ -235,17 +240,18 @@ func (r recordSpec) check() error {
 
 // --- expansion ---
 
-// bundleDrafts expands schema.cnf into the ensure requests, built fresh
-// per call.
-func bundleDrafts() map[string]*BundleEnsure {
+// bundleDrafts expands schema.cnf into the ensure requests for a space
+// of one kind, built fresh per call. A private property is left out of
+// a collab space's drafts, so nobody there adds it or waits for it.
+func bundleDrafts(kind string) map[string]*BundleEnsure {
 	out := map[string]*BundleEnsure{}
 	for _, b := range schema {
-		out[b.key] = b.val.expand()
+		out[b.key] = b.val.expand(kind)
 	}
 	return out
 }
 
-func (b bundleSpec) expand() *BundleEnsure {
+func (b bundleSpec) expand(kind string) *BundleEnsure {
 	e := &BundleEnsure{Id: b.Id, Name: b.Name, XKey: b.XKey, Hidden: b.Hidden, Collection: b.Collection}
 	if b.Layout != nil {
 		e.Layout = map[string]any{"type": b.Layout.Type}
@@ -255,6 +261,9 @@ func (b bundleSpec) expand() *BundleEnsure {
 		e.RootProperties = map[string]any{"miniapp": map[string]any{"bundle": b.Id, "pos": b.Miniapp.Pos}}
 	}
 	for i, p := range b.Properties {
+		if p.val.Private && kind != kindPrivate {
+			continue // the position of the others stays the list's
+		}
 		e.Properties = append(e.Properties, p.val.expand(p.key, lexPos(i), b.Choices[p.key]))
 	}
 	for i, key := range b.Parts {
@@ -284,6 +293,9 @@ func (p propSpec) expand(xkey, pos string, choices list[optionSpec]) PropertyDra
 			xf["relation"] = map[string]any{"targetTypes": slices.Clone(p.To)}
 		}
 		d.Meta = map[string]any{"index": "none"} // ids and identities; the link index has the edges
+	case "links":
+		xf["links"] = "links"
+		d.Meta = map[string]any{"index": "none"}
 	}
 	if p.Index != "" {
 		d.Meta = map[string]any{"index": p.Index}

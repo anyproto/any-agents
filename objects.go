@@ -121,6 +121,7 @@ type ctxInfo struct {
 	scope     string
 	projectId string
 	sessionId string // session object id, in the private space
+	sid       string // that session's harness id
 }
 
 func currentContext(c *Client, st *State, sp *Space, sessionFlag, projectFlag string) ctxInfo {
@@ -137,6 +138,7 @@ func currentContext(c *Client, st *State, sp *Space, sessionFlag, projectFlag st
 			// this machine: trust it only when it works in the cwd's repo.
 			if exact || scope == "" || scope == resolveScope(cwd) {
 				ci.sessionId, _ = row["id"].(string)
+				ci.sid = sid
 				if ci.scope == "" {
 					ci.scope = scope
 				}

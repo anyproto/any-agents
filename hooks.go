@@ -245,6 +245,9 @@ func hookPrompt(tool Tool) {
 			recordErrorStat("session reopen", err)
 		}
 	}
+	if err := syncSessionTerminal(c, st, in.SessionId); err != nil {
+		recordErrorStat("session terminal", err)
+	}
 	prompt := strings.TrimSpace(in.Prompt)
 	notice := unreadCollabNotice(c, st, in.SessionId)
 	if len(prompt) < 20 || len(strings.Fields(prompt)) < 4 ||
