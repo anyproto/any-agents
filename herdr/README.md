@@ -22,9 +22,9 @@ You need the herdr desktop app, any-agents set up on this computer with a
 collab space, and the any server running (the Any desktop app, or
 `any run`).
 
-1. Install any-agents from this branch. Until anyproto/any-agents#14 and
-   #15 are merged, only this branch records on each session page the
-   terminal it runs in and the collabs it took part in:
+1. Install any-agents from this branch: it is `main` plus this folder. Since
+   0.5.2, any-agents records on each session page the terminal it runs in
+   and the collabs it took part in.
 
    ```sh
    git clone -b herdr-mod https://github.com/anyproto/any-agents
