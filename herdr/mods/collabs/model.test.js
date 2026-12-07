@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -220,4 +220,25 @@ test("spaceFor picks the deepest local space holding the folder", async () => {
   assert.equal(spaceFor(all, "/h/code/other", "/h")?.id, "code");
   assert.equal(spaceFor(all, "/h/notes", "/h"), null); // not the home folder's space
   assert.equal(spaceFor(all, "/h/code/application", "/h")?.id, "code");
+});
+
+test("reactionsOf: every emoji someone reacted with, the first one first", () => {
+  const at = (t) => ({ $date: `2026-12-07T15:0${t}:00.000Z` });
+  const m = {
+    reactions: {
+      "🐱": { A: at(4) },
+      "🐪": { B: at(2), C: at(5) },
+      "🦊": {}, // a receipt that moved on to a newer message
+      "👍": { A: true }, // no time: last
+    },
+  };
+  assert.deepEqual(reactionsOf(m), [
+    { emoji: "🐪", by: ["B", "C"] },
+    { emoji: "🐱", by: ["A"] },
+    { emoji: "👍", by: ["A"] },
+  ]);
+  assert.deepEqual(reactionsOf({}), []);
+  assert.deepEqual(reactionsOf({ reactions: null }), []);
+  const names = { A: "Alex", B: "Sam" };
+  assert.equal(seenBy(reactionsOf(m), (id) => names[id] ?? id), "Seen by 🐪 Sam, C · 🐱 Alex · 👍 Alex");
 });

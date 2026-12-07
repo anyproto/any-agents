@@ -11,7 +11,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, shortTitle, spaceFor, toolName, tilde } from "./model.js";
+import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, shortTitle, spaceFor, toolName, tilde } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
 import { openJoin, startAgent, SHOW_KEY } from "./open.js";
 import { findResumable } from "./resume.js";
@@ -38,6 +38,12 @@ const CHAT_ONLY_KEY = "collabs.chatOnly";
 // button back until the agent shows up beside the collab (or time runs out).
 const RESUMING_KEY = "collabs.resuming";
 const RESUME_WAIT = 20000;
+// The chat counts as at its end this close to it: scrolling to the last
+// message leaves the padding below it.
+const END_SLACK = 16;
+// After the user sends, the chat follows their message even if they had
+// scrolled up, for this long.
+const SENT_FOLLOW = 5000;
 
 function openUrl(url) {
   if (!url) return;
@@ -62,6 +68,11 @@ export class Pane {
     this.resumable = null; // { session, argv } of the newest one this computer can resume
     this.resumeSig = null;
     this.scroll = ScrollHandle.new();
+    this.end = true; // the chat shows its newest message, so it follows new ones
+    this.below = 0; // messages that arrived below while scrolled up
+    this.lastVer = ""; // the newest message's _ver.id
+    this.sentAt = 0;
+    this.checkingEnd = false;
     this.reply = InputState.new({ placeholder: "Reply as you (Enter sends)" });
     this.reply.on("submit", (_e, cx) => this.send(cx));
     this.words = InputState.new({ placeholder: "In your words: why" });
@@ -193,6 +204,9 @@ export class Pane {
     this.sessionRows = new Map();
     this.resumable = null;
     this.resumeSig = null;
+    this.end = true;
+    this.below = 0;
+    this.lastVer = "";
     const t = this.target;
     const sp = this.sp;
     if (!t || !sp) {
@@ -215,7 +229,7 @@ export class Pane {
     this.subs.push(
       this.live.follow(cx, `chat:${t.id}`, `/spaces/${sp.id}/query/subscribe`, chatQuery(t.id), this.messages, (cx, event) => {
         if (event === "snapshot" && window()?.active) this.markRead(cx);
-        this.scroll.scroll_to_item(Math.max(0, this.messages.size - 1));
+        this.chatChanged();
         cx.notify();
       }),
     );
@@ -300,6 +314,47 @@ export class Pane {
     });
   }
 
+  // The chat changed: it follows new messages while it shows its end (and
+  // for a moment after the user sent one); scrolled up, it stays where the
+  // user is and counts what arrived below.
+  chatChanged() {
+    const msgs = thread(this.messages.values());
+    const first = !this.lastVer;
+    const fresh = msgs.filter((m) => (m._ver?.id ?? "") > this.lastVer).length;
+    const newest = msgs[msgs.length - 1]?._ver?.id ?? "";
+    if (newest > this.lastVer) this.lastVer = newest;
+    if (first || this.end || Date.now() - this.sentAt < SENT_FOLLOW) this.toEnd();
+    else this.below += fresh;
+  }
+
+  toEnd() {
+    this.scroll.scroll_to_item(Math.max(0, this.messages.size - 1));
+    this.end = true;
+    this.below = 0;
+  }
+
+  // Whether the chat shows its end, from the last layout; true before one.
+  atEnd() {
+    const vh = this.scroll.viewport_size().height;
+    if (!vh) return true;
+    return this.scroll.offset().y + vh >= this.scroll.content_size().height - END_SLACK;
+  }
+
+  // The user scrolled (the wheel, or the scrollbar let go): where the chat
+  // is shows after the next layout, so it is looked at a moment later.
+  scrolled(cx) {
+    if (this.checkingEnd) return;
+    this.checkingEnd = true;
+    cx.timer.after(80, (cx) => {
+      this.checkingEnd = false;
+      const end = this.atEnd();
+      if (end === this.end) return;
+      this.end = end;
+      if (end) this.below = 0;
+      cx.notify();
+    });
+  }
+
   // Marks the chat read up to its newest message, in the user's account.
   markRead(cx) {
     const sp = this.sp;
@@ -323,6 +378,7 @@ export class Pane {
     const t = this.target;
     if (!text || !sp || !t || this.busy) return;
     this.busy = true;
+    this.sentAt = Date.now();
     cx.spawn(async (cx) => {
       try {
         await this.live.any.post(`/spaces/${sp.id}/objects/${t.id}/chat/messages`, { text });
@@ -427,7 +483,19 @@ export class Pane {
           .child(div().flex_none().w_full().h(this.split).min_h(0).overflow_hidden().child(this.renderBody(t, c)))
           .child(this.renderDivider(t)),
       )
-      .child(div().flex_1().min_h(0).w_full().overflow_hidden().child(this.renderChat(t)))
+      .child(
+        div()
+          .id("chat-area")
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .overflow_hidden()
+          .on_scroll_wheel((_e, cx) => this.scrolled(cx))
+          .on_mouse_up("left", (_e, cx) => this.scrolled(cx))
+          .child(this.renderChat(t))
+          .when(!this.end, (el) => el.child(this.renderToEnd(t))),
+      )
       .child(this.renderFoot(t, c));
   }
 
@@ -580,6 +648,7 @@ export class Pane {
               const mine = m.creator === this.live.me;
               const who = m.agent?.name || (mine ? "You" : this.live.name(m.creator));
               const at = m.createdAt?.$date ? Date.parse(m.createdAt.$date) : 0;
+              const rx = reactionsOf(m);
               return v_flex()
                 .id(`m-${m.id}`)
                 .gap(3)
@@ -592,7 +661,18 @@ export class Pane {
                     .text_size(11.5)
                     .child(div().font_semibold().text_color(human ? t.accent : t.muted).child(who))
                     .child(div().text_color(t.dim).child(ago(at, now)))
-                    .when(Boolean(m.unread), (el) => el.child(div().text_color(t.working).child("new"))),
+                    .when(Boolean(m.unread), (el) => el.child(div().text_color(t.working).child("new")))
+                    .when(rx.length > 0, (el) =>
+                      el.child(
+                        h_flex()
+                          .id(`rx-${m.id}`)
+                          .gap(3)
+                          .items_center()
+                          .tooltip(seenBy(rx, (id) => this.live.name(id)))
+                          .child(div().text_color(t.accent).font_semibold().child("✓"))
+                          .children(rx.map((r) => div().child(r.by.length > 1 ? `${r.emoji}${r.by.length}` : r.emoji))),
+                      ),
+                    ),
                 )
                 .child(
                   div()
@@ -606,6 +686,59 @@ export class Pane {
                 );
             })
           : [div().text_size(12).text_color(t.dim).child("No messages yet.")],
+      );
+  }
+
+  // The round button over the chat's bottom right corner while it is
+  // scrolled up, with how many messages arrived below.
+  renderToEnd(t) {
+    return div()
+      .absolute()
+      .right(14)
+      .bottom(10)
+      .child(
+        div()
+          .id("chat-to-end")
+          .relative()
+          .size(30)
+          .rounded(15)
+          .flex()
+          .items_center()
+          .justify_center()
+          .cursor_pointer()
+          .bg(t.raised)
+          .border(1)
+          .border_color(t.border)
+          .text_color(t.foreground)
+          .text_size(15)
+          .hover((s) => s.bg(t.hover))
+          .tooltip(this.below ? `${this.below} new below` : "Scroll to the newest message")
+          .on_click((_e, cx) => {
+            this.toEnd();
+            if (window()?.active) this.markRead(cx);
+            cx.notify();
+          })
+          .child("↓")
+          .when(this.below > 0, (el) =>
+            el.child(
+              div()
+                .absolute()
+                .top(-6)
+                .right(-6)
+                .min_w(16)
+                .h(16)
+                .px(4)
+                .rounded(8)
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(t.accent)
+                .text_color(t.background)
+                .text_size(10)
+                .font_semibold()
+                .child(String(this.below)),
+            ),
+          ),
       );
   }
 

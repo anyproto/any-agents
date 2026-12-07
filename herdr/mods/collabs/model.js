@@ -203,6 +203,25 @@ export function thread(records) {
   });
 }
 
+// A message's reactions, [{ emoji, by }] with by the reactors' identities,
+// the emoji first reacted with first. Agents react with their session's
+// animal as a read receipt that moves to the newest message they read; the
+// emoji it left behind has no reactor and is left out.
+export function reactionsOf(m) {
+  const out = [];
+  for (const [emoji, who] of Object.entries(m?.reactions ?? {})) {
+    const by = Object.keys(who ?? {}).sort();
+    if (!by.length) continue;
+    const at = Math.min(...by.map((id) => when(who[id]) ?? Infinity));
+    out.push({ emoji, by, at });
+  }
+  out.sort((a, b) => (a.at === b.at ? (a.emoji < b.emoji ? -1 : 1) : a.at < b.at ? -1 : 1));
+  return out.map(({ emoji, by }) => ({ emoji, by }));
+}
+
+// "Seen by 🐪 Sam · 🐱 Alex" for reactionsOf's list.
+export const seenBy = (reactions, name) => "Seen by " + reactions.map((r) => `${r.emoji} ${r.by.map(name).join(", ")}`).join(" · ");
+
 // "3m", "2h", "5d" since `ms`.
 export function ago(ms, now) {
   if (!ms) return "";
