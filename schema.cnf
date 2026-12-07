@@ -20,7 +20,7 @@
 #   choice, relation, member, links (array). links is an array of
 #   any:// references of any shape, global links into other spaces
 #   included, marked for the link index (xFormat.links). index sets meta.index, "none" or
-#   "basic"; relation and member default to "none". to lists the xKeys
+#   "basic"; relation, member and links default to "none". to lists the xKeys
 #   a relation targets. hideEmpty shows the row only when it has a
 #   value (an any-ui vendor key). private keeps the property out of
 #   collab spaces: only the private space's bundle gets it.

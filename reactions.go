@@ -375,11 +375,17 @@ func lockReceipts(objectId string) (unlock func(), ok bool) {
 func lockCollab(objectId, what string) (unlock func(), ok bool) {
 	p := filepath.Join(stateDir(), "collab", objectId+"."+what+".lock")
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	return lockFile(p, receiptBudget)
+}
+
+// lockFile takes an exclusive flock on a file, creating it; it gives up
+// after budget.
+func lockFile(p string, budget time.Duration) (unlock func(), ok bool) {
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, false
 	}
-	deadline := time.Now().Add(receiptBudget)
+	deadline := time.Now().Add(budget)
 	for syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		if time.Now().After(deadline) {
 			f.Close()

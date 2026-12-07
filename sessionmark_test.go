@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // privateState is a state with a private space "priv" and a collab space
@@ -40,10 +41,14 @@ type sessionServer struct {
 	writes    []string // "METHOD path body"
 	queries   int
 	failQuery bool
+	slowQuery time.Duration // how long a query takes, before it reads the row
 }
 
 func (s *sessionServer) client(t *testing.T) *Client {
 	return newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/objects/query") {
+			time.Sleep(s.slowQuery)
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		body, _ := io.ReadAll(r.Body)
@@ -148,9 +153,11 @@ func TestPrivatePropsStayOutOfCollabSpaces(t *testing.T) {
 func TestEnsureBundlesAddsPrivatePropsOnlyInPrivateSpace(t *testing.T) {
 	var mu sync.Mutex
 	added := map[string][]string{} // space → xKeys added to its Session collection
+	requests := 0
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		requests++
 		body, _ := io.ReadAll(r.Body)
 		parts := strings.Split(r.URL.Path, "/") // "", v1, spaces, <space>, …
 		space := parts[3]
@@ -190,10 +197,26 @@ func TestEnsureBundlesAddsPrivatePropsOnlyInPrivateSpace(t *testing.T) {
 			t.Errorf("%s: state has terminal %q, collabs %q", kind, sp.prop("session", "terminal"), sp.prop("session", "collabs"))
 		}
 	}
-	// state.json carries the ids, and a second run adds nothing
+	// state.json carries the ids, and a second run asks for nothing: a
+	// collab space is complete without the private properties
 	st2, err := loadState()
 	if err != nil || st2.space(kindPrivate).prop("session", "terminal") != "id-terminal" || st2.space(kindPrivate).prop("session", "collabs") != "id-collabs" {
 		t.Fatalf("state.json: %v, %v", st2.space(kindPrivate).lookup("session").Props, err)
+	}
+	mu.Lock()
+	before := requests
+	mu.Unlock()
+	for _, kind := range []string{kindPrivate, kindCollab} {
+		sp := st2.space(kind)
+		sp.SetupVersion = setupVersion // what a complete first run records
+		if complete, err := ensureBundles(c, sp); err != nil || !complete {
+			t.Fatalf("%s: second run = %v, %v", kind, complete, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != before {
+		t.Fatalf("the second run made %d requests", requests-before)
 	}
 }
 
@@ -293,67 +316,117 @@ func TestNoteSessionCollab(t *testing.T) {
 	st := privateState()
 	team := st.space("team")
 
-	t.Setenv("ANY_AGENTS_TOOL", "claude")
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	noteSessionCollab(c, st, team, "c1")
+	noteSessionCollab(c, st, team, "c1", "")
 	if srv.queries != 0 || len(srv.writes) != 0 {
 		t.Fatalf("outside a session: %d queries, writes %v", srv.queries, srv.writes)
 	}
 
-	inSession(t, "s1")
+	// the session given, not the one the command runs in (collab open -s)
+	inSession(t, "elsewhere")
 	srv.failQuery = true
-	noteSessionCollab(c, st, team, "c1")
+	noteSessionCollab(c, st, team, "c1", "s1")
 	if len(srv.writes) != 0 || !collabsAre(srv.row, other) {
 		t.Fatalf("a failed read wrote: %v, row %v", srv.writes, srv.row)
 	}
 	srv.failQuery = false
 
-	noteSessionCollab(c, st, team, "c1")
+	noteSessionCollab(c, st, team, "c1", "s1")
 	want := []string{other, globalLink("team", "c1")}
 	if !collabsAre(srv.row, want...) || len(srv.writes) != 1 {
 		t.Fatalf("collabs = %v, writes %v; want %v", srv.row["p-collabs"], srv.writes, want)
 	}
+	if !listed(sessionFile("s1", ".collabs"), want[1]) || listed(sessionFile("elsewhere", ".collabs"), want[1]) {
+		t.Fatal("recorded under the wrong session")
+	}
 	queries := srv.queries
-	noteSessionCollab(c, st, team, "c1")
+	noteSessionCollab(c, st, team, "c1", "s1")
 	if srv.queries != queries || len(srv.writes) != 1 {
 		t.Fatalf("a known collab cost %d queries, writes %v", srv.queries-queries, srv.writes)
 	}
 
 	// a link already on the page (written from another machine's state)
 	// is recorded, not written again
-	noteSessionCollab(c, st, team, "c0")
-	noteSessionCollab(c, st, team, "c0")
+	noteSessionCollab(c, st, team, "c0", "s1")
+	noteSessionCollab(c, st, team, "c0", "s1")
 	if !collabsAre(srv.row, want...) || len(srv.writes) != 1 || srv.queries != queries+1 {
 		t.Fatalf("a listed collab: row %v, writes %v, %d queries", srv.row["p-collabs"], srv.writes, srv.queries-queries)
 	}
 
 	// another session starts its own list record
-	inSession(t, "s2")
-	noteSessionCollab(c, st, team, "c1")
+	noteSessionCollab(c, st, team, "c1", "s2")
 	if srv.queries != queries+2 || len(srv.writes) != 1 {
 		t.Fatalf("s2: %d queries, writes %v", srv.queries-queries, srv.writes)
 	}
 }
 
-// Joining leaves a line on the session page; joining again does not.
+// Collab commands of one session running at once (a background wait and
+// a say) each add their link: neither write replaces the other's list.
+func TestNoteSessionCollabConcurrent(t *testing.T) {
+	srv := &sessionServer{row: map[string]any{}, slowQuery: 100 * time.Millisecond}
+	c := srv.client(t)
+	st := privateState()
+	team := st.space("team")
+	ids := []string{"c1", "c2", "c3", "c4"}
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Go(func() { noteSessionCollab(c, st, team, id, "s1") })
+	}
+	wg.Wait()
+	got, _ := srv.row["p-collabs"].([]any)
+	for _, id := range ids {
+		if !slices.Contains(got, any(globalLink("team", id))) {
+			t.Errorf("%s lost: collabs = %v, writes %v", id, got, srv.writes)
+		}
+	}
+}
+
+// Joining leaves a line on the session page once per session and collab,
+// whatever the session did with the collab before; joining again does
+// not.
 func TestJoinNotesSessionPage(t *testing.T) {
 	srv := &sessionServer{row: map[string]any{}}
 	c := srv.client(t)
 	st := privateState()
 	team := st.space("team")
-	inSession(t, "s1")
-	markSeen("c1", "s1", seenSet{})
 	line := `Joined collab [Fix the cursor](any://o/team/c1) in Team.`
-	out := capture(t, &os.Stdout, func() {
-		if err := collabJoin(c, st, team, "c1"); err != nil {
-			t.Error(err)
+	join := func(sid string) {
+		t.Helper()
+		inSession(t, sid)
+		out := capture(t, &os.Stdout, func() {
+			if err := collabJoin(c, st, team, "c1"); err != nil {
+				t.Error(err)
+			}
+		})
+		if !strings.Contains(out, "joined") {
+			t.Fatalf("%s: join printed %q", sid, out)
 		}
-	})
-	if !strings.Contains(out, "joined") || srv.written(line) != 1 || srv.written("/objects/so/editor/editor_blocks/markdown/append") != 1 {
-		t.Fatalf("join: out %q, writes %v", out, srv.writes)
 	}
-	if srv.written(`"c-assignees":["any://u/me"]`) != 1 {
+	markSeen("c1", "s1", seenSet{})
+	join("s1")
+	join("s1")
+	if srv.written(line) != 1 || srv.written("/objects/so/editor/editor_blocks/markdown/append") != 1 {
+		t.Fatalf("two joins: writes %v", srv.writes)
+	}
+	if srv.written(`"c-assignees":["any://u/me"]`) != 2 {
 		t.Fatalf("join did not assign: %v", srv.writes)
+	}
+
+	// a wait listed the collab before the session joined
+	markSeen("c1", "s2", seenSet{})
+	noteSessionCollab(c, st, team, "c1", "s2")
+	join("s2")
+	join("s2")
+	if srv.written(line) != 2 {
+		t.Fatalf("join after a wait: writes %v", srv.writes)
+	}
+
+	// a space set up before the collabs property existed
+	delete(st.private().bundle("session").Props, "collabs")
+	markSeen("c1", "s3", seenSet{})
+	join("s3")
+	join("s3")
+	if srv.written(line) != 3 {
+		t.Fatalf("join without the property: writes %v", srv.writes)
 	}
 }
 

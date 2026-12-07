@@ -179,12 +179,12 @@ func cmdCollab(args []string) {
 			warnHeldElsewhere(id)
 			markEngaged(id)
 			if wait {
-				noteSessionCollab(c, st, sp, id)
+				noteSessionCollab(c, st, sp, id, currentSessionId())
 			}
 		}
 		if !wait {
 			engage(id)
-			defer noteSessionCollab(c, st, sp, id)
+			defer noteSessionCollab(c, st, sp, id, currentSessionId())
 		}
 		switch args[0] {
 		case "join":
@@ -362,7 +362,7 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 	if ci.sessionId != "" {
 		_ = c.MarkdownAppend(sp.st.private().Id, ci.sessionId, fmt.Sprintf("\nOpened collab [%s](%s) in %s.\n", name, globalLink(sp.Id, id), sp.Name))
 	}
-	noteSessionCollab(c, st, sp, id)
+	noteSessionCollab(c, st, sp, id, ci.sid)
 	markSeen(id, currentSessionId(), seenSet{})
 	markEngaged(id)
 	_ = renderStatusPage(c, sp)
@@ -593,12 +593,7 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 		return err
 	}
 	fmt.Printf("%s  joined\n", globalLink(sp.Id, id))
-	if priv := st.private(); priv != nil && sid != "" && !sessionNoted(sid, globalLink(sp.Id, id)) {
-		if srow := sessionById(quickClient(c), priv, sid); srow != nil {
-			sessionObj, _ := srow["id"].(string)
-			_ = c.MarkdownAppend(priv.Id, sessionObj, fmt.Sprintf("\nJoined collab [%s](%s) in %s.\n", nameOf(row), globalLink(sp.Id, id), sp.Name))
-		}
-	}
+	noteSessionJoin(c, st, sp, id, nameOf(row))
 	if read && sid != "" {
 		// What the session read before joining gets its receipt now.
 		qc := quickClient(c)

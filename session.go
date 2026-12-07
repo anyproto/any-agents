@@ -230,30 +230,48 @@ func syncSessionTerminal(c *Client, st *State, sessionId string) error {
 	return nil
 }
 
-// sessionNoted reports whether this machine already listed the collab on
-// the session's page (the first join of a session writes its body line).
-func sessionNoted(sessionId, link string) bool {
-	b, err := os.ReadFile(sessionFile(sessionId, ".collabs"))
-	return err == nil && contains(strings.Fields(string(b)), link)
+// listed reports whether a line is in one of a session's record files.
+func listed(path, line string) bool {
+	b, err := os.ReadFile(path)
+	return err == nil && contains(strings.Fields(string(b)), line)
 }
 
-// noteSessionCollab adds a collab's link to the collabs of the session
-// this command runs in, when it is not there yet. Outside a session it
-// does nothing. A session page that cannot be read is left alone, so a
-// failed read never replaces the list; a failed write is logged and the
-// next collab command tries again.
-func noteSessionCollab(c *Client, st *State, sp *Space, collabId string) {
-	sid := currentSessionId()
+// lockSession serializes the read-modify-writes of one session's page on
+// this machine: an agent runs several collab commands of one session at
+// once (a background wait and a say), and two lists read at once would
+// lose one link. The holder makes at most two calls of receiptBudget.
+func lockSession(sessionId string) (unlock func(), ok bool) {
+	p := sessionFile(sessionId, ".lock")
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	return lockFile(p, 2*receiptBudget+time.Second)
+}
+
+// noteSessionCollab adds a collab's link to the collabs of a session (its
+// harness id), when it is not there yet; "" (outside a session) does
+// nothing. A session page that cannot be read is left alone, so a failed
+// read never replaces the list; a failed write is logged and the next
+// collab command tries again. Best effort: each call is bounded, so a
+// hung server can't hold a collab command.
+func noteSessionCollab(c *Client, st *State, sp *Space, collabId, sid string) {
 	priv := st.private()
 	if sid == "" || priv == nil || priv.prop("session", "collabs") == "" {
 		return
 	}
 	link := globalLink(sp.Id, collabId)
 	known := sessionFile(sid, ".collabs")
-	if sessionNoted(sid, link) {
+	if listed(known, link) {
 		return
 	}
-	row := sessionById(quickClient(c), priv, sid)
+	unlock, ok := lockSession(sid)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if listed(known, link) {
+		return
+	}
+	qc := quickClient(c)
+	row := sessionById(qc, priv, sid)
 	if row == nil {
 		return
 	}
@@ -267,7 +285,7 @@ func noteSessionCollab(c *Client, st *State, sp *Space, collabId string) {
 	}
 	if !contains(links, link) {
 		objectId, _ := row["id"].(string)
-		if err := c.SetProperties(priv.Id, objectId, t, props(priv, "session", map[string]any{
+		if err := qc.SetProperties(priv.Id, objectId, t, props(priv, "session", map[string]any{
 			"collabs": append(links, link),
 		})); err != nil {
 			fmt.Fprintf(os.Stderr, "any-agents: session collabs: %v\n", err)
@@ -275,6 +293,41 @@ func noteSessionCollab(c *Client, st *State, sp *Space, collabId string) {
 		}
 	}
 	appendLine(known, link)
+}
+
+// noteSessionJoin leaves a line on the page of the session this command
+// runs in the first time it joins a collab: once per session and collab,
+// whatever the session did with the collab before.
+func noteSessionJoin(c *Client, st *State, sp *Space, collabId, collabName string) {
+	sid := currentSessionId()
+	priv := st.private()
+	if sid == "" || priv == nil {
+		return
+	}
+	link := globalLink(sp.Id, collabId)
+	joined := sessionFile(sid, ".joined")
+	if listed(joined, link) {
+		return
+	}
+	unlock, ok := lockSession(sid)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if listed(joined, link) {
+		return
+	}
+	qc := quickClient(c)
+	row := sessionById(qc, priv, sid)
+	if row == nil {
+		return
+	}
+	objectId, _ := row["id"].(string)
+	if err := qc.MarkdownAppend(priv.Id, objectId, fmt.Sprintf("\nJoined collab [%s](%s) in %s.\n", collabName, link, sp.Name)); err != nil {
+		fmt.Fprintf(os.Stderr, "any-agents: session page: %v\n", err)
+		return
+	}
+	appendLine(joined, link)
 }
 
 // sessionReopen restores a session marked ended on an idle Stop when the
