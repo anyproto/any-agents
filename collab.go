@@ -27,14 +27,23 @@ import (
 
 var collabOpen = []string{"request", "in_progress"}
 
-// resolveCollab turns <id|link> into the space and object id: a link
-// names its space; otherwise --space; otherwise every collab space is tried.
-func resolveCollab(c *Client, st *State, ref, spaceFlag string) (*Space, string, error) {
+// resolveCollab turns <id|link> into the space and the full object id: a
+// link names its space; otherwise --space; otherwise every collab space
+// is tried. lazy leaves a short id in a known space as given, for a
+// caller that resolves it itself.
+func resolveCollab(c *Client, st *State, ref, spaceFlag string, lazy bool) (*Space, string, error) {
 	id := parseObjectId(ref)
+	in := func(sp *Space) (*Space, string, error) {
+		catchUp(st, sp)
+		if lazy {
+			return sp, id, nil
+		}
+		full, err := fullObjectId(c, sp, id)
+		return sp, full, err
+	}
 	if spaceId := parseSpaceId(ref); spaceId != "" && spaceId != ref {
 		if sp := st.space(spaceId); sp != nil {
-			catchUp(st, sp)
-			return sp, id, nil
+			return in(sp)
 		}
 		return nil, "", fmt.Errorf("space %s of %s is not set up here", spaceId, ref)
 	}
@@ -43,17 +52,57 @@ func resolveCollab(c *Client, st *State, ref, spaceFlag string) (*Space, string,
 		if err != nil {
 			return nil, "", err
 		}
-		catchUp(st, sp)
-		return sp, id, nil
+		return in(sp)
 	}
+	// A server that is away is the answer; a short id ambiguous in one
+	// space may still be unique in another.
+	var ambiguous error
 	for _, sp := range st.collabs() {
-		if _, err := c.GetObject(sp.Id, id); err == nil {
+		row, err := c.GetObject(sp.Id, id)
+		if err == nil {
 			catchUp(st, sp)
+			if full, _ := row["id"].(string); full != "" {
+				id = full
+			}
 			return sp, id, nil
 		}
+		if transient(err) {
+			return nil, "", err
+		}
+		if isCode(err, "object.ambiguous_id") && ambiguous == nil {
+			ambiguous = err
+		}
+	}
+	if ambiguous != nil {
+		return nil, "", ambiguous
 	}
 	return nil, "", fmt.Errorf("collab %s not found in any collab space (pass its link or --space)", ref)
 }
+
+// fullObjectId turns a short id into the full one: routes resolve short
+// ids, filters and the cursor files do not.
+func fullObjectId(c *Client, sp *Space, id string) (string, error) {
+	if !isShortId(id) {
+		return id, nil
+	}
+	row, err := c.GetObject(sp.Id, id)
+	if err != nil {
+		return "", err
+	}
+	if full, _ := row["id"].(string); full != "" {
+		return full, nil
+	}
+	return id, nil
+}
+
+// isShortId reports whether id is a short object id: the head of a full
+// id, an optional bafyrei and 5 to 52 base32 characters, shorter than
+// a full id's 59 (any's docs/03-api.md § Object ids).
+func isShortId(id string) bool {
+	return len(id) < 59 && shortIdRe.MatchString(id)
+}
+
+var shortIdRe = regexp.MustCompile(`^(bafyrei)?[a-z2-7]{5,52}$`)
 
 func collabSpace(st *State, flag string) *Space {
 	sp := spaceOf(st, flag)
@@ -82,7 +131,7 @@ func cmdCollab(args []string) {
 		if len(pos) < 1 {
 			fatal(fmt.Errorf("collab show <id>"))
 		}
-		sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String())
+		sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String(), false)
 		if err != nil {
 			fatal(err)
 		}
@@ -103,15 +152,33 @@ func cmdCollab(args []string) {
 		if len(pos) < 1 {
 			fatal(fmt.Errorf("collab %s <id>", args[0]))
 		}
-		sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String())
+		wait := args[0] == "wait"
+		timeout, _ := time.ParseDuration(fs.Lookup("timeout").Value.String())
+		rc := c
+		if wait {
+			// A wait leaves a short id to collabWait, which resolves it
+			// within its own outage handling; finding the space of a bare
+			// id is bounded like the wait's other requests.
+			rc = boundedClient(c, min(pollTimeout, max(timeout, time.Second)))
+		}
+		sp, id, err := resolveCollab(rc, st, pos[0], fs.Lookup("space").Value.String(), wait)
+		if wait && transient(err) {
+			waitServerDown(err)
+		}
 		if err != nil {
 			fatal(err)
 		}
 		if !sp.has("collab") {
 			fatal(fmt.Errorf("collabs are off in %s on this machine — run `any-agents install` (after updating the any server if it predates chat on user types)", sp.Name))
 		}
-		warnHeldElsewhere(id)
-		markEngaged(id)
+		engage := func(full string) {
+			id = full
+			warnHeldElsewhere(id)
+			markEngaged(id)
+		}
+		if !wait {
+			engage(id)
+		}
 		switch args[0] {
 		case "join":
 			if err := collabJoin(c, st, sp, id); err != nil {
@@ -177,12 +244,12 @@ func cmdCollab(args []string) {
 			}
 			fmt.Fprintf(os.Stderr, "any-agents: posted; now wait for the reply with `any-agents collab wait %s --timeout 60m` in the background (a foreground command is cut at the harness's limit; exit 2 = none yet, run it again) until the collab closes; once your part is done, `collab done <link> --met \"<evidence>\"` records your agreement\n", globalLink(sp.Id, id))
 		case "wait":
-			timeout, _ := time.ParseDuration(fs.Lookup("timeout").Value.String())
-			msgs, closedAs, err := collabWait(c, st, sp, id, timeout, fs.Lookup("all").Value.String() == "true")
+			// engage runs once the id is the full one, before the first
+			// read; markRead below keys on it too.
+			msgs, closedAs, err := collabWait(c, st, sp, id, timeout, fs.Lookup("all").Value.String() == "true", engage)
 			var down *serverDownError
 			if errors.As(err, &down) {
-				fmt.Fprintf(os.Stderr, "any-agents: %v; the Any app is not running or not unlocked: do not rerun the wait in a loop, tell the user and rerun only once they say it is back\n", down)
-				os.Exit(2)
+				waitServerDown(down)
 			}
 			if err != nil {
 				fatal(err)
@@ -468,7 +535,7 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 // this one are still unseen, and wait skips the session's own messages.
 // A first word on a machine that never read the collab starts the
 // cursor here, so a reply that lands before the wait starts is caught.
-// The send is recorded before it goes out, so a wait polling meanwhile
+// The send is recorded before it goes out, so a wait reading meanwhile
 // (or after a send that failed once the server took it) knows it.
 func collabSay(c *Client, st *State, sp *Space, id, text string) error {
 	sid := currentSessionId()
@@ -615,6 +682,17 @@ func memberNames(members map[string]string, links []string) []string {
 // retries through.
 var maxOutage = 30 * time.Second
 
+// snapshotCap bounds how long a stream may take to its snapshot, keepalives
+// or not.
+var snapshotCap = 2 * time.Minute
+
+// retryBase is the first backoff step of a wait.
+var retryBase = 2 * time.Second
+
+// streamHealthy is how long the streams stay up before a stream end
+// starts the backoff afresh.
+var streamHealthy = time.Minute
+
 // pollTimeout bounds one request of a wait.
 var pollTimeout = 15 * time.Second
 
@@ -623,6 +701,20 @@ type serverDownError struct{ last error }
 
 func (e *serverDownError) Error() string {
 	return "server unavailable: " + e.last.Error()
+}
+
+// waitServerDown ends a wait whose server stayed away: exit 2, and the
+// agent is told not to loop on it.
+func waitServerDown(err error) {
+	fmt.Fprintf(os.Stderr, "any-agents: %v; the Any app is not running or not unlocked: do not rerun the wait in a loop, tell the user and rerun only once they say it is back\n", err)
+	os.Exit(2)
+}
+
+// boundedClient is c with every request cut at d.
+func boundedClient(c *Client, d time.Duration) *Client {
+	bc := *c
+	bc.hc = &http.Client{Transport: c.hc.Transport, Timeout: d}
+	return &bc
 }
 
 // rediscoverAddr finds where my own account's server now listens, "" to
@@ -643,40 +735,33 @@ func rediscoverAddr(st *State) string {
 	return ""
 }
 
-// collabWait polls the chat until a message newer than the session's
-// cursor arrives (by default one this session did not write: the
-// member's other sessions count as others), or the timeout passes.
-func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duration, all bool) ([]map[string]any, string, error) {
+// collabWait waits for a message newer than the session's cursor (by
+// default one this session did not write: the member's other sessions
+// count as others), the collab's close, or the timeout. It holds two
+// event streams, the chat after the cursor and the collab once closed,
+// and reads only when one of them changes.
+//
+// ready, when set, gets the full id once, before the first read.
+func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duration, all bool, ready func(id string)) ([]map[string]any, string, error) {
 	deadline := time.Now().Add(timeout)
 	sid := currentSessionId()
-	closed := func(c *Client) string {
-		row, err := c.GetObject(sp.Id, id)
-		if err != nil {
-			return ""
-		}
-		switch s := choiceOf(row, sp.owner("collab"), sp.prop("collab", "status")); s {
-		case "done", "canceled":
-			return s
-		}
-		return ""
-	}
 	// No cursor of its own: the session copies where the machine is; on a
 	// machine that never read the collab the backlog is `collab show`'s
 	// job, so wait starts from now and names what it skipped. A collab
 	// opened here has an empty cursor and every reply counts. Taken inside
-	// the loop so a server that is down at the start is waited out instead
-	// of recording an empty cursor.
-	_, haveCursor := readCursor(cursorPath(id, sid))
+	// the loop, after a short id is resolved, so a server that is down at
+	// the start is waited out instead of recording an empty cursor.
 	var cursor string
-	cursorRead := false
-	// A restarting server (network error, 502-504, 401 auth.required) is
-	// waited out silently: exiting would wake the agent for nothing. Backoff
-	// 2s doubling to 30s with jitter, reset on success. The outage is given
-	// maxOutage in all (and never past the deadline): a restart is over by
-	// then, a longer one means the app is closed and the agent should know.
-	// The attempt after the last sleep still runs; only its failure gives up.
+	haveCursor, cursorChecked, cursorRead := false, false, false
+	// A restarting server (network error, 502-504, 401 auth.required, a
+	// stream it ends) is waited out silently: exiting would wake the agent
+	// for nothing. Backoff 2s doubling to 30s with jitter, reset once the
+	// streams prove healthy. The outage is given maxOutage in all (and
+	// never past the deadline): a restart is over by then, a longer one
+	// means the app is closed and the agent should know. The attempt after
+	// the last sleep still runs; only its failure gives up.
 	var downSince time.Time
-	delay := 2 * time.Second
+	delay := retryBase
 	down := func(err error) error {
 		if downSince.IsZero() {
 			downSince = time.Now()
@@ -713,29 +798,83 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 		}
 		return true, down(err)
 	}
-	for {
-		// One poll never outlives the wait or a stuck server: a hung app
-		// (not a restart) would otherwise hold a request for the 90s client
-		// timeout.
-		pollFor := pollTimeout
-		if left := time.Until(deadline); left < pollFor {
-			pollFor = left
+	// left is what the wait has left, at least a second: the attempt
+	// after the last sleep still runs.
+	left := func() time.Duration {
+		if d := time.Until(deadline); d > time.Second {
+			return d
 		}
-		if pollFor < time.Second {
-			pollFor = time.Second
+		return time.Second
+	}
+	// bound is one request's budget: a hung app (not a restart) would
+	// otherwise hold it for the 90s client timeout.
+	bound := func() time.Duration { return min(pollTimeout, left()) }
+	req := func() *Client { return boundedClient(c, bound()) }
+	// gone names a collab the server no longer has. Dataset routes answer
+	// 404 for a deleted object and an unknown one alike; the object's own
+	// row tells them apart (410 deleted, 404 not in this space).
+	gone := func(err error) error {
+		if !isCode(err, "object.not_found") {
+			return err
 		}
-		pc := *c
-		pc.hc = &http.Client{Transport: c.hc.Transport, Timeout: pollFor}
+		_, gerr := req().GetObject(sp.Id, id)
+		switch {
+		case isCode(gerr, "object.deleted"):
+			return errObjectDeleted
+		case isCode(gerr, "object.not_found"):
+			return fmt.Errorf("collab %s is not in %s", globalLink(sp.Id, id), sp.Name)
+		case gerr != nil:
+			return gerr
+		}
+		return err
+	}
+	// read takes the messages after the cursor and moves the cursor past
+	// them, until one to report turns up or the chat is read out.
+	read := func() ([]map[string]any, error) {
+		for {
+			prev := cursor
+			msgs, err := chatSince(req(), sp, id, cursor, 50)
+			if err != nil {
+				return nil, gone(err)
+			}
+			out := msgs
+			if !all {
+				out = unseen(msgs, ownPostsOf(id, sid), st.Identity)
+			}
+			if len(msgs) > 0 {
+				cursor = lastVer(msgs)
+				if saved, _ := loadCursor(id, sid); cursor > saved {
+					saveCursor(id, sid, cursor)
+				}
+			}
+			// A cursor that did not move would fetch the same page again;
+			// the next change wakes the read instead.
+			if len(out) > 0 || len(msgs) < 50 || cursor <= prev {
+				return out, nil
+			}
+		}
+	}
+	// watch opens both streams before the first read, so a change after a
+	// read always wakes the next one.
+	watch := func() ([]map[string]any, string, error) {
+		if isShortId(id) {
+			full, err := fullObjectId(req(), sp, id)
+			if err != nil {
+				return nil, "", err
+			}
+			id = full
+		}
+		if ready != nil {
+			ready(id)
+			ready = nil
+		}
+		if !cursorChecked {
+			_, haveCursor = readCursor(cursorPath(id, sid))
+			cursorChecked = true
+		}
 		if !haveCursor {
-			if err := ensureCursor(&pc, st, sp, id, sid); err != nil {
-				retry, derr := fail(err)
-				if !retry {
-					return nil, "", err
-				}
-				if derr != nil {
-					return nil, "", derr
-				}
-				continue
+			if err := ensureCursor(req(), st, sp, id, sid); err != nil {
+				return nil, "", err
 			}
 			haveCursor = true
 		}
@@ -745,58 +884,132 @@ func collabWait(c *Client, st *State, sp *Space, id string, timeout time.Duratio
 			cursor, _ = loadCursor(id, sid)
 			cursorRead = true
 		}
-		msgs, err := chatSince(&pc, sp, id, cursor, 50)
+		// A slow snapshot comes with keepalives, so the stall watchdog
+		// does not end it; snapshotCap does.
+		snapFor := func() time.Duration { return min(left(), snapshotCap) }
+		// The chat frames only wake the read, so they carry ids alone.
+		openChat := func() (*eventStream, error) {
+			s, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/query/subscribe", Query{
+				ObjectId: id, Dataset: "chat_messages", Filter: sinceFilter(cursor), Sort: []string{"_ver.id", "id"},
+				Projection: map[string]any{"id": 1},
+			}, bound())
+			if err != nil {
+				return nil, gone(err)
+			}
+			if _, err := s.awaitSnapshot(snapFor()); err != nil {
+				s.Close()
+				return nil, gone(err)
+			}
+			return s, nil
+		}
+		chat, err := openChat()
 		if err != nil {
-			retry, derr := fail(err)
-			if !retry {
-				return nil, "", err
-			}
-			if derr != nil {
-				return nil, "", derr
-			}
-			continue
+			return nil, "", err
+		}
+		defer func() { chat.Close() }()
+		chatCursor := cursor
+		shut, err := c.Subscribe("/v1/spaces/"+seg(sp.Id)+"/objects/query/subscribe", Query{
+			Filter: map[string]any{"id": id, propPath(sp, "collab", "status"): map[string]any{"$in": []string{"done", "canceled"}}},
+			Sort:   []string{"id"},
+			Limit:  1,
+		}, bound())
+		if err != nil {
+			return nil, "", err
+		}
+		defer shut.Close()
+		f, err := shut.awaitSnapshot(snapFor())
+		if err != nil {
+			return nil, "", err
+		}
+		closedAs, err := closedIn(f, sp, "")
+		if err != nil {
+			return nil, "", err
 		}
 		if !downSince.IsZero() {
-			// Back up: resume only once it is verified to be my account. The
-			// chat answer is dropped and fetched again after the check.
-			acc, aerr := pc.Account()
-			if aerr != nil {
-				retry, derr := fail(aerr)
-				if !retry {
-					return nil, "", aerr
-				}
-				if derr != nil {
-					return nil, "", derr
-				}
-				continue
+			// Back up: resume only once it is verified to be my account.
+			acc, err := req().Account()
+			if err != nil {
+				return nil, "", err
 			}
 			if st.Identity != "" && acc.Id != st.Identity {
 				return nil, "", fmt.Errorf("the server now runs another account (%s, expected %s); not resuming", shortId(acc.Id), shortId(st.Identity))
 			}
+		}
+		// The backoff resets only once the streams stayed up streamHealthy,
+		// whatever then ends them: a server that ends every stream soon
+		// after it opens, frames or not, is reopened ever more slowly.
+		live := time.Now()
+		ended := func(err error) error {
+			if time.Since(live) >= streamHealthy {
+				delay = retryBase
+			}
+			return err
+		}
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		for {
+			out, err := read()
+			if err != nil {
+				return nil, "", ended(err)
+			}
+			// The outage ends with a read that went through: streams that
+			// open while reads fail are still an outage.
 			downSince = time.Time{}
-			delay = 2 * time.Second
-			continue
-		}
-		out := msgs
-		if !all {
-			out = unseen(msgs, ownPostsOf(id, sid), st.Identity)
-		}
-		if len(msgs) > 0 {
-			cursor = lastVer(msgs)
-			if saved, _ := loadCursor(id, sid); cursor > saved {
-				saveCursor(id, sid, cursor)
+			if len(out) > 0 {
+				return out, "", nil
+			}
+			if closedAs != "" {
+				return nil, closedAs, nil
+			}
+			if cursor != chatCursor {
+				// The chat stream follows the cursor, or reactions on the
+				// messages behind it (read receipts) would keep waking the
+				// read. What lands meanwhile is read after the new snapshot.
+				next, err := openChat()
+				if err != nil {
+					return nil, "", ended(err)
+				}
+				chat.Close()
+				chat, chatCursor = next, cursor
+				continue
+			}
+			select {
+			case _, ok := <-chat.frames:
+				if !ok {
+					return nil, "", ended(chat.err)
+				}
+			case f, ok := <-shut.frames:
+				if !ok {
+					return nil, "", ended(shut.err)
+				}
+				if closedAs, err = closedIn(f, sp, closedAs); err != nil {
+					return nil, "", err
+				}
+			case <-timer.C:
+				return nil, "", nil
 			}
 		}
-		if len(out) > 0 {
-			return out, "", nil
+	}
+	for {
+		out, closedAs, err := watch()
+		if err == nil {
+			return out, closedAs, nil
 		}
-		if s := closed(&pc); s != "" {
-			return nil, s, nil
+		if errors.Is(err, errObjectDeleted) {
+			return nil, "", fmt.Errorf("collab %s was deleted", globalLink(sp.Id, id))
 		}
-		if time.Now().After(deadline) {
+		// A stream or request that fails once the deadline passed ends the
+		// wait as a timeout; only an outage already under way is reported.
+		if transient(err) && downSince.IsZero() && !time.Now().Before(deadline) {
 			return nil, "", nil
 		}
-		time.Sleep(2 * time.Second)
+		retry, derr := fail(err)
+		if !retry {
+			return nil, "", err
+		}
+		if derr != nil {
+			return nil, "", derr
+		}
 	}
 }
 
@@ -896,15 +1109,69 @@ func msgIdOf(m map[string]any) string {
 
 // chatSince reads messages after a version cursor, oldest first.
 func chatSince(c *Client, sp *Space, objectId, cursor string, limit int) ([]map[string]any, error) {
-	var filter map[string]any
-	if cursor != "" {
-		// _ver.id is the creation version; an edit moves _ver.text only.
-		filter = map[string]any{"$or": []any{
-			map[string]any{"_ver.id": map[string]any{"$gt": cursor}},
-			map[string]any{"_ver.text": map[string]any{"$gt": cursor}},
-		}}
+	return c.QueryRecords(sp.Id, objectId, "chat_messages", sinceFilter(cursor), []string{"_ver.id"}, limit)
+}
+
+// closedIn reads a frame of the status stream, whose window holds the
+// collab's row only while it is done or canceled, and returns the status
+// the collab is left in ("" while open).
+func closedIn(f sseFrame, sp *Space, cur string) (string, error) {
+	type rec struct {
+		Doc map[string]any `json:"doc"`
 	}
-	return c.QueryRecords(sp.Id, objectId, "chat_messages", filter, []string{"_ver.id"}, limit)
+	// A status it cannot read counts as open, as a read of the object does.
+	status := func(doc map[string]any) string {
+		switch s := choiceOf(doc, sp.owner("collab"), sp.prop("collab", "status")); s {
+		case "done", "canceled":
+			return s
+		}
+		return ""
+	}
+	switch f.event {
+	case "snapshot":
+		var snap struct {
+			Records []map[string]any `json:"records"`
+		}
+		if err := json.Unmarshal(f.data, &snap); err != nil {
+			// A reopen would read the same snapshot again.
+			return "", fmt.Errorf("status snapshot: %w", err)
+		}
+		if len(snap.Records) == 0 {
+			return "", nil
+		}
+		return status(snap.Records[0]), nil
+	case "changes":
+		var events []struct {
+			Added   []rec             `json:"added"`
+			Updated []rec             `json:"updated"`
+			Removed []json.RawMessage `json:"removed"`
+		}
+		if err := json.Unmarshal(f.data, &events); err != nil {
+			return "", &streamEndError{"bad status changes: " + err.Error()}
+		}
+		for _, e := range events {
+			if len(e.Removed) > 0 {
+				cur = ""
+			}
+			for _, r := range append(e.Added, e.Updated...) {
+				cur = status(r.Doc)
+			}
+		}
+	}
+	return cur, nil
+}
+
+// sinceFilter matches the messages posted or edited after a version
+// cursor; nil (every message) for an empty one.
+func sinceFilter(cursor string) map[string]any {
+	if cursor == "" {
+		return nil
+	}
+	// _ver.id is the creation version; an edit moves _ver.text only.
+	return map[string]any{"$or": []any{
+		map[string]any{"_ver.id": map[string]any{"$gt": cursor}},
+		map[string]any{"_ver.text": map[string]any{"$gt": cursor}},
+	}}
 }
 
 // chatTail reads the newest n messages, oldest first.

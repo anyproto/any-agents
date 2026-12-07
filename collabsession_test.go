@@ -121,10 +121,14 @@ func TestOwnPostsBySession(t *testing.T) {
 	}
 }
 
-// chatServer answers every chat read with msgs and every object read
-// with an open collab.
+// chatServer answers every chat read with msgs, every object read with
+// an open collab, and every subscribe with a view that never changes.
 func chatServer(t *testing.T, msgs []map[string]any) *Client {
 	return newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/subscribe") {
+			serveStream(w, r, "[]", nil)
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/query") {
 			_ = json.NewEncoder(w).Encode(map[string]any{"records": msgs})
 			return
@@ -147,7 +151,7 @@ func TestWaitWakesOnSiblingSession(t *testing.T) {
 	for sid, want := range map[string]string{"s1": "answer from s2", "s2": "request from s1"} {
 		inSession(t, sid)
 		saveCursor("obj", sid, "")
-		out, closed, err := collabWait(c, &State{Identity: "me"}, &Space{Id: "sp"}, "obj", 5*time.Second, false)
+		out, closed, err := collabWait(c, &State{Identity: "me"}, &Space{Id: "sp"}, "obj", 5*time.Second, false, nil)
 		if err != nil || closed != "" || len(out) != 1 || out[0]["text"] != want {
 			t.Errorf("%s: wait = %v, %q, %v; want only %q", sid, out, closed, err, want)
 		}
@@ -164,7 +168,7 @@ func TestWaitSkipsOwnMessage(t *testing.T) {
 	inSession(t, "s1")
 	saveCursor("obj", "s1", "")
 	saveCursor("obj", "s2", "")
-	out, _, err := collabWait(c, &State{Identity: "me"}, &Space{Id: "sp"}, "obj", 2*time.Second, false)
+	out, _, err := collabWait(c, &State{Identity: "me"}, &Space{Id: "sp"}, "obj", 2*time.Second, false, nil)
 	if err != nil || len(out) != 0 {
 		t.Fatalf("wait on own messages = %v, %v; want a timeout", out, err)
 	}

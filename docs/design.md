@@ -265,9 +265,15 @@ Semantics
   a machine that never read the collab it starts at the newest message
   and is told how many earlier messages `collab show` prints.
 - `say` records a send before it goes out and its message id once the
-  server returns it, so a wait polling meanwhile, or after a send that
+  server returns it, so a wait reading meanwhile, or after a send that
   failed once the server took it, knows the session's own message; an
   unrecorded send matches only messages from the minutes after it.
+- `wait` does not poll: it holds two `/query/subscribe` streams, the
+  chat after its cursor (ids only) and the collab filtered on a closed
+  status. It reads the chat on each chat change and takes the close
+  from the status stream itself. A stream the server ends (restart,
+  logout, overflow) or that stays silent past the keepalives is reopened
+  through the outage backoff; a deleted collab ends the wait.
 - A member who already agreed to close posts no second vote, so the
   member's other sessions are not woken by a repeat.
 - `wait` and `show` tag each chat line with the signer's id
