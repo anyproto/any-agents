@@ -7,11 +7,11 @@
 // reopen posts the user's words and then sets the properties the way
 // any-agents does.
 
-import { div } from "gpui-kit";
+import { div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, shortTitle, spaceFor, toolName, tilde } from "./model.js";
+import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, bodyHeight, SPLIT_MIN, DIVIDER_H, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
 import { openJoin, startAgent, SHOW_KEY } from "./open.js";
 import { findResumable } from "./resume.js";
@@ -31,7 +31,8 @@ const MD_SIZE = 14;
 // The request's height above the chat, dragged by the divider and shared by
 // every collab pane.
 const SPLIT_KEY = "collabs.split";
-const SPLIT_MIN = 48;
+// The request's last lines fade out over this much while more is below.
+const BODY_FADE = 40;
 // Chat only: the request folded away, shared by every collab pane.
 const CHAT_ONLY_KEY = "collabs.chatOnly";
 // { link, until }: a resumed agent is starting; every pane holds its Resume
@@ -44,10 +45,31 @@ const END_SLACK = 16;
 // After the user sends, the chat follows their message even if they had
 // scrolled up, for this long.
 const SENT_FOLLOW = 5000;
+// A long message folds to this height, its last FADE_H px fading out.
+const FOLDED_H = 160;
+const FADE_H = 48;
+// A big message is laid out before its markdown is parsed (that runs in the
+// background), so "short" is only provisional this long after its first
+// measure; a long one in that time still folds it.
+const FOLD_SETTLE = 2000;
+// While the chat scrolls, where it is gets read once a frame, until it has
+// stood still this long (and no button is held on it).
+const WATCH_MS = 16;
+const WATCH_IDLE = 200;
+// The fade's shape: the whole layer it fills.
+const RECT = () => PathBuilder.fill().move_to("0%", "0%").line_to("100%", "0%").line_to("100%", "100%").line_to("0%", "100%").close().build();
 
 // A text color a little softer than c: c at 70%, or the theme's dim when c
 // is not a plain #rrggbb.
 const soften = (c, t) => (/^#[0-9a-f]{6}$/i.test(c ?? "") ? c + "b3" : t.dim);
+
+// How far a scroll area is scrolled. GPUI adds a wheel's delta to the offset
+// at once and clamps it only at the next layout, so between the two a wheel
+// past the end reads as scrolled further than the content allows (and an
+// area with nothing to scroll as scrolled at all); clamp it as layout will.
+function scrolledY(h) {
+  return Math.min(h.offset().y, Math.max(0, h.content_size().height - h.viewport_size().height));
+}
 
 function openUrl(url) {
   if (!url) return;
@@ -76,7 +98,19 @@ export class Pane {
     this.below = 0; // messages that arrived below while scrolled up
     this.lastVer = ""; // the newest message's _ver.id
     this.sentAt = 0;
-    this.checkingEnd = false;
+    this.sizes = new Map(); // message id → { msg, body } heights, logical px
+    this.folds = new Map(); // message id → "short" | "fold" | "open", settled once measured
+    this.codeOpen = new Set(); // "<message id>/<k>" of opened long code blocks
+    this.pin = null; // { index, y } of the pinned header last drawn
+    this.watch = null; // the scroll watch's timer, while it runs
+    this.watchY = -1;
+    this.watchAt = 0;
+    this.held = false; // a button is down on the chat (a scrollbar drag)
+    this.bodyScroll = ScrollHandle.new();
+    this.bodyNat = null; // the request's natural height, logical px
+    this.space = 0; // the height the request, the divider and the chat share
+    this.bodyShown = 0; // the request's height as last drawn
+    this.bodyMore = false; // the request has more below where it is scrolled
     this.reply = InputState.new({ placeholder: "Reply as you (Enter sends)" });
     this.reply.on("submit", (_e, cx) => this.send(cx));
     this.words = InputState.new({ placeholder: "In your words: why" });
@@ -211,6 +245,10 @@ export class Pane {
     this.end = true;
     this.below = 0;
     this.lastVer = "";
+    this.pin = null;
+    this.bodyNat = null;
+    this.bodyMore = false;
+    this.bodyScroll.scroll_to_item(0);
     const t = this.target;
     const sp = this.sp;
     if (!t || !sp) {
@@ -233,7 +271,7 @@ export class Pane {
     this.subs.push(
       this.live.follow(cx, `chat:${t.id}`, `/spaces/${sp.id}/query/subscribe`, chatQuery(t.id), this.messages, (cx, event) => {
         if (event === "snapshot" && window()?.active) this.markRead(cx);
-        this.chatChanged();
+        this.chatChanged(cx);
         cx.notify();
       }),
     );
@@ -321,45 +359,113 @@ export class Pane {
   // The chat changed: it follows new messages while it shows its end (and
   // for a moment after the user sent one); scrolled up, it stays where the
   // user is and counts what arrived below.
-  chatChanged() {
+  chatChanged(cx) {
     const msgs = thread(this.messages.values());
     const first = !this.lastVer;
     const fresh = msgs.filter((m) => (m._ver?.id ?? "") > this.lastVer).length;
     const newest = msgs[msgs.length - 1]?._ver?.id ?? "";
     if (newest > this.lastVer) this.lastVer = newest;
-    if (first || this.end || Date.now() - this.sentAt < SENT_FOLLOW) this.toEnd();
+    if (first || this.end || Date.now() - this.sentAt < SENT_FOLLOW) this.toEnd(cx);
     else this.below += fresh;
   }
 
   // Scrolls to the end marker after the last message: GPUI reveals a child
   // taller than the chat from its top, so a long last message would stop
   // the scroll at its start.
-  toEnd() {
+  toEnd(cx) {
     this.scroll.scroll_to_item(Math.max(1, this.messages.size));
     this.end = true;
     this.below = 0;
+    if (cx) this.watchScroll(cx);
+  }
+
+  // Scrolls to the start of message i (GPUI shows a message taller than the
+  // chat from its top) and leaves following the end.
+  jump(i, cx) {
+    const n = this.messages.size;
+    if (i < 0 || i >= n) return;
+    this.scroll.scroll_to_item(i);
+    this.end = false;
+    this.watchScroll(cx);
+    cx.notify();
   }
 
   // Whether the chat shows its end, from the last layout; true before one.
   atEnd() {
     const vh = this.scroll.viewport_size().height;
     if (!vh) return true;
-    return this.scroll.offset().y + vh >= this.scroll.content_size().height - END_SLACK;
+    return scrolledY(this.scroll) + vh >= this.scroll.content_size().height - END_SLACK;
   }
 
-  // The user scrolled (the wheel, or the scrollbar let go): where the chat
-  // is shows after the next layout, so it is looked at a moment later.
-  scrolled(cx) {
-    if (this.checkingEnd) return;
-    this.checkingEnd = true;
-    cx.timer.after(80, (cx) => {
-      this.checkingEnd = false;
-      const end = this.atEnd();
-      if (end === this.end) return;
+  // The chat scrolls or is about to (the wheel, a scrollbar drag, a jump):
+  // where it is shows only after a layout, so it is read once a frame until
+  // it stands still, and the pane redraws when the pinned header or the end
+  // state changes.
+  watchScroll(cx) {
+    this.watchAt = Date.now();
+    this.watchY = null; // look at least once more
+    if (this.watch) return;
+    this.watch = cx.timer.every(WATCH_MS, (cx) => {
+      const y = `${scrolledY(this.scroll)}/${scrolledY(this.bodyScroll)}`;
+      if (y !== this.watchY) {
+        this.watchY = y;
+        this.watchAt = Date.now();
+        if (this.settle()) cx.notify();
+      } else if (!this.held && Date.now() - this.watchAt > WATCH_IDLE) {
+        this.watch.cancel();
+        this.watch = null;
+      }
+    });
+  }
+
+  // Works out the pinned header, the end state and whether the request has
+  // more below, from the last layout; true when any changed.
+  settle() {
+    const msgs = thread(this.messages.values());
+    const pin = pinFor(msgs.map((m) => this.sizes.get(m.id)?.msg), scrolledY(this.scroll));
+    const end = this.atEnd();
+    const b = this.bodyScroll;
+    const more = scrolledY(b) + b.viewport_size().height < b.content_size().height - 2;
+    const same = (a, b) => (!a && !b) || (a && b && a.index === b.index && Math.round(a.y) === Math.round(b.y));
+    if (same(pin, this.pin) && end === this.end && more === this.bodyMore) return false;
+    this.pin = pin;
+    this.bodyMore = more;
+    if (end !== this.end) {
       this.end = end;
       if (end) this.below = 0;
-      cx.notify();
-    });
+    }
+    return true;
+  }
+
+  // A message's height ("msg") or its body's natural height ("body") came
+  // from layout, in window px. Body heights from a real width settle whether
+  // the message folds: a long one folds it, a short one may still turn long
+  // for FOLD_SETTLE after the first (its markdown still parsing). After that
+  // nothing refolds, so nothing shrinks while it is read.
+  sized(id, kind, size, cx) {
+    const zoom = Number(settings()?.zoom) || 1;
+    const s = this.sizes.get(id) ?? {};
+    s[kind] = size.height / zoom;
+    this.sizes.set(id, s);
+    if (kind === "body" && size.width / zoom >= 100) {
+      s.at ??= Date.now();
+      const fold = this.folds.get(id);
+      if (!fold || (fold === "short" && Date.now() - s.at < FOLD_SETTLE)) {
+        const long = isLong(s.body, this.scroll.viewport_size().height);
+        this.folds.set(id, long ? "fold" : "short");
+        if (long) return cx.notify();
+      }
+    }
+    if (kind === "msg" && this.settle()) cx.notify();
+  }
+
+  // Show more / Show less on message i.
+  toggleFold(m, i, cx) {
+    const open = this.folds.get(m.id) === "fold";
+    this.folds.set(m.id, open ? "open" : "fold");
+    // Folding a message read from its middle brings its start back.
+    if (!open && this.pin?.index === i) this.jump(i, cx);
+    cx.notify();
   }
 
   // Marks the chat read up to its newest message, in the user's account.
@@ -430,6 +536,12 @@ export class Pane {
   }
 
   link(url, cx) {
+    if (url.startsWith("collab-fold:")) {
+      const key = url.slice("collab-fold:".length);
+      if (!this.codeOpen.delete(key)) this.codeOpen.add(key);
+      cx.notify();
+      return;
+    }
     const target = parseLink(url);
     if (target && this.live.space(target.space)) {
       const i = this.links.indexOf(url);
@@ -480,30 +592,54 @@ export class Pane {
           .child(this.live.error ? errorLine(t, this.live, "pane-error") : error || "Loading…"),
       );
     }
+    const msgs = thread(this.messages.values());
+    const pinned = this.pin ? msgs[this.pin.index] : null;
+    const withBody = Boolean(this.body) && !shared(CHAT_ONLY_KEY);
+    this.bodyShown = bodyHeight(this.bodyNat, this.split, this.space, msgs.length > 0);
     return root
       .when(this.links.length > 1, (el) => el.child(this.renderPicker(t)))
       .child(this.renderHead(t, c))
-      // The request above, the chat below, each scrolling on its own; the
-      // divider between them drags.
-      .when(Boolean(this.body) && !shared(CHAT_ONLY_KEY), (el) =>
-        el
-          .child(div().flex_none().w_full().h(this.split).min_h(0).overflow_hidden().child(this.renderBody(t, c)))
-          .child(this.renderDivider(t)),
-      )
       .child(
-        div()
-          .id("chat-area")
-          .relative()
+        // The request above, the chat below, each scrolling on its own; the
+        // divider between them drags while there are messages.
+        v_flex()
+          .id("collab-mid")
           .flex_1()
           .min_h(0)
           .w_full()
-          .overflow_hidden()
-          .on_scroll_wheel((_e, cx) => this.scrolled(cx))
-          .on_mouse_up("left", (_e, cx) => this.scrolled(cx))
-          .child(this.renderChat(t))
-          .when(!this.end, (el) => el.child(this.renderToEnd(t))),
+          .on_size_change((size, cx) => {
+            const h = Math.round(size.height / (Number(settings()?.zoom) || 1));
+            if (h === this.space) return;
+            this.space = h;
+            cx.notify();
+          })
+          .when(withBody, (el) => el.child(this.renderBody(t, c)).child(this.renderDivider(t, msgs.length > 0)))
+          .child(this.renderChatArea(t, msgs, pinned)),
       )
       .child(this.renderFoot(t, c));
+  }
+
+  // The chat, with the pinned header and the scroll-down button over it.
+  renderChatArea(t, msgs, pinned) {
+    return div()
+      .id("chat-area")
+      .relative()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .overflow_hidden()
+      .on_scroll_wheel((_e, cx) => this.watchScroll(cx))
+      .on_mouse_down("left", (_e, cx) => {
+        this.held = true;
+        this.watchScroll(cx);
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        this.held = false;
+        this.watchScroll(cx);
+      })
+      .child(this.renderChat(t, msgs))
+      .when(Boolean(pinned), (el) => el.child(this.renderPin(t, pinned, this.pin.index, msgs.length, this.pin.y)))
+      .when(!this.end, (el) => el.child(this.renderToEnd(t)));
   }
 
   renderPicker(t) {
@@ -588,18 +724,21 @@ export class Pane {
       );
   }
 
-  renderDivider(t) {
+  // The line under the request. With messages it drags the request's
+  // height, from the height it is drawn at; with none the request sizes
+  // itself and the line stays put.
+  renderDivider(t, drags) {
     const zoom = () => settings()?.zoom || 1;
+    const line = div().w_full().h(1).bg(this.drag ? t.accent : t.border);
+    if (!drags) return div().id("collab-divider").flex_none().w_full().h(DIVIDER_H).child(line);
     return div()
       .id("collab-divider")
       .flex_none()
       .w_full()
-      .h(7)
-      .flex()
-      .items_center()
+      .h(DIVIDER_H)
       .cursor_row_resize()
       .on_mouse_down("left", (e) => {
-        this.drag = { y: e.position.y, from: this.split };
+        this.drag = { y: e.position.y, from: this.bodyShown };
       })
       .on_window_mouse_move((e, cx) => {
         if (!this.drag) return;
@@ -615,89 +754,239 @@ export class Pane {
         this.drag = null;
         setShared(SPLIT_KEY, this.split);
       })
-      .child(div().w_full().h(1).bg(this.drag ? t.accent : t.border));
+      .child(line);
   }
 
+  // The request on its own panel: the theme's canvas, padded inside, its
+  // last lines fading out while there is more below.
   renderBody(t, c) {
-    return v_flex()
-      .id("collab-body")
-      .size_full()
-      .overflow_y_scrollbar()
-      .px(14)
-      .py(8)
+    const bg = t.canvas || t.background;
+    const clear = /^#[0-9a-f]{6}$/i.test(bg ?? "") ? bg + "00" : bg;
+    return div()
+      .id("collab-body-box")
+      .flex_none()
+      .relative()
+      .w_full()
+      .h(this.bodyShown)
+      .overflow_hidden()
+      .bg(bg)
       .child(
-        div()
-          .text_size(MD_SIZE)
+        v_flex()
+          .id("collab-body")
+          .size_full()
+          .overflow_y_scrollbar()
+          .track_scroll(this.bodyScroll)
+          .on_scroll_wheel((_e, cx) => this.watchScroll(cx))
           .child(
-            TextView.markdown(`body-${c.id}`, this.body)
-              .raw_html(false)
-              .selectable(true)
-              .on_link_click((url, cx) => this.link(url, cx)),
+            div()
+              .id("collab-body-in")
+              .flex_none()
+              .w_full()
+              .px(16)
+              .py(12)
+              .text_size(MD_SIZE)
+              .on_size_change((size, cx) => {
+                const h = Math.round(size.height / (Number(settings()?.zoom) || 1));
+                if (h !== this.bodyNat) {
+                  this.bodyNat = h;
+                  cx.notify();
+                }
+                this.watchScroll(cx);
+              })
+              .child(
+                TextView.markdown(`body-${c.id}`, this.body)
+                  .raw_html(false)
+                  .selectable(true)
+                  .on_link_click((url, cx) => this.link(url, cx)),
+              ),
           ),
+      )
+      .when(this.bodyMore, (el) =>
+        el.child(
+          globalThis.window
+            .paint_path(RECT(), Background.linear_gradient(180, clear, bg))
+            .absolute()
+            .left(0)
+            .right(10)
+            .bottom(0)
+            .h(BODY_FADE),
+        ),
       );
   }
 
-  renderChat(t) {
+  // A message's header: who, via which agent, when, and who read it. `key`
+  // keeps element ids apart between the message and the pinned copy.
+  renderWho(t, m, now, key) {
+    const human = !m.agent?.name;
+    const mine = m.creator === this.live.me;
+    // "Alex via Claude 🐪": the member first, the agent after.
+    const { who, via } = human ? { who: mine ? "You" : this.live.name(m.creator), via: "" } : agentLabel(m.agent.name);
+    const at = m.createdAt?.$date ? Date.parse(m.createdAt.$date) : 0;
+    const rx = reactionsOf(m);
+    return h_flex()
+      .gap(6)
+      .min_w(0)
+      .text_size(11.5)
+      .child(div().font_semibold().text_color(human ? t.accent : t.muted).child(who))
+      .when(Boolean(via), (el) => el.child(div().ml(-2).text_color(soften(t.muted, t)).child(`via ${via}`)))
+      .child(div().text_color(t.dim).child(ago(at, now)))
+      .when(Boolean(m.unread), (el) => el.child(div().text_color(t.working).child("new")))
+      .when(rx.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .id(`${key}rx-${m.id}`)
+            .gap(3)
+            .items_center()
+            .tooltip(seenBy(rx, (id) => this.live.name(id)))
+            .child(div().text_color(t.accent).font_semibold().child("✓"))
+            .children(rx.map((r) => div().child(r.by.length > 1 ? `${r.emoji}${r.by.length}` : r.emoji))),
+        ),
+      );
+  }
+
+  // The left bar's color: the account's own, from renderChat's last list
+  // (see authorColors), so a member and their agents share it; the user's
+  // own is the accent.
+  barColor(t, m) {
+    return t[this.hues?.get(m.creator ?? "")] || t.accent;
+  }
+
+  renderChat(t, msgs) {
     const now = Date.now();
-    const msgs = thread(this.messages.values());
+    const bg = t.background;
+    const clear = /^#[0-9a-f]{6}$/i.test(bg ?? "") ? bg + "00" : bg;
+    this.hues = authorColors(msgs, this.live.me, authorPalette(t));
     return v_flex()
       .id("collab-chat")
       .size_full()
       .overflow_y_scrollbar()
       .track_scroll(this.scroll)
       .px(14)
-      .py(8)
-      .gap(10)
+      .py(CHAT_PAD)
+      .gap(CHAT_GAP)
       .children(
         msgs.length
-          ? msgs.map((m) => {
-              const human = !m.agent?.name;
-              const mine = m.creator === this.live.me;
-              // "Roma via Claude 🐪": the member first, the agent after.
-              const { who, via } = human ? { who: mine ? "You" : this.live.name(m.creator), via: "" } : agentLabel(m.agent.name);
-              const at = m.createdAt?.$date ? Date.parse(m.createdAt.$date) : 0;
-              const rx = reactionsOf(m);
+          ? msgs.map((m, i) => {
+              const fold = this.folds.get(m.id);
+              const folded = fold === "fold";
               return v_flex()
                 .id(`m-${m.id}`)
                 .gap(3)
                 .pl(8)
                 .border_l(2)
-                .border_color(human ? t.accent : m.unread ? t.working : t.border)
+                .border_color(this.barColor(t, m))
+                .on_size_change((size, cx) => this.sized(m.id, "msg", size, cx))
+                .child(this.renderWho(t, m, now, ""))
                 .child(
-                  h_flex()
-                    .gap(6)
-                    .text_size(11.5)
-                    .child(div().font_semibold().text_color(human ? t.accent : t.muted).child(who))
-                    .when(Boolean(via), (el) => el.child(div().ml(-2).text_color(soften(t.muted, t)).child(`via ${via}`)))
-                    .child(div().text_color(t.dim).child(ago(at, now)))
-                    .when(Boolean(m.unread), (el) => el.child(div().text_color(t.working).child("new")))
-                    .when(rx.length > 0, (el) =>
+                  // The body at its natural height, clipped while folded.
+                  v_flex()
+                    .id(`mc-${m.id}`)
+                    .relative()
+                    .overflow_hidden()
+                    .when(folded, (el) => el.h(FOLDED_H))
+                    .child(
+                      div()
+                        .id(`mb-${m.id}`)
+                        .flex_none()
+                        .w_full()
+                        .text_size(MD_SIZE)
+                        .on_size_change((size, cx) => this.sized(m.id, "body", size, cx))
+                        .child(
+                          TextView.markdown(`mt-${m.id}`, foldCode(m.text ?? "", m.id, this.codeOpen))
+                            .raw_html(false)
+                            .selectable(true)
+                            .on_link_click((url, cx) => this.link(url, cx)),
+                        ),
+                    )
+                    .when(folded, (el) =>
                       el.child(
-                        h_flex()
-                          .id(`rx-${m.id}`)
-                          .gap(3)
-                          .items_center()
-                          .tooltip(seenBy(rx, (id) => this.live.name(id)))
-                          .child(div().text_color(t.accent).font_semibold().child("✓"))
-                          .children(rx.map((r) => div().child(r.by.length > 1 ? `${r.emoji}${r.by.length}` : r.emoji))),
+                        globalThis.window
+                          .paint_path(RECT(), Background.linear_gradient(180, clear, bg))
+                          .absolute()
+                          .left(0)
+                          .right(0)
+                          .bottom(0)
+                          .h(FADE_H),
                       ),
                     ),
                 )
-                .child(
-                  div()
-                    .text_size(MD_SIZE)
-                    .child(
-                      TextView.markdown(`mt-${m.id}`, m.text ?? "")
-                        .raw_html(false)
-                        .selectable(true)
-                        .on_link_click((url, cx) => this.link(url, cx)),
-                    ),
+                .when(fold === "fold" || fold === "open", (el) =>
+                  el.child(
+                    div()
+                      .id(`mf-${m.id}`)
+                      .text_size(12)
+                      .text_color(t.accent)
+                      .cursor_pointer()
+                      .hover((s) => s.text_color(t.foreground))
+                      .on_click((_e, cx) => this.toggleFold(m, i, cx))
+                      .child(folded ? "Show more" : "Show less"),
+                  ),
                 );
             })
           : [div().text_size(12).text_color(t.dim).child("No messages yet.")],
       )
       // The end marker toEnd scrolls to: the child after the last message.
       .child(div().id("chat-end").flex_none().w_full().h(0));
+  }
+
+  // The header of the message the chat's top is in, pinned over the chat
+  // once the message's own header reaches PIN_TOP from the top: its text and
+  // its colored line start PIN_TOP down, where the header's were, so nothing
+  // moves as it takes over. The next message pushes it up (y <= 0). The
+  // header goes to the message's start; the chevrons to the one before and
+  // after. They sit apart from the header so they never shift its line.
+  renderPin(t, m, i, n, y) {
+    const arrow = (id, icon, to, tip) =>
+      div()
+        .id(id)
+        .size(20)
+        .rounded(4)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(tip)
+        .on_click((_e, cx) => this.jump(to, cx))
+        .child(svg(icon).size(14).text_color(t.muted));
+    return div()
+      .absolute()
+      .top(y)
+      .left(0)
+      .right(10)
+      .h(PIN_H)
+      .bg(t.background)
+      .border_b(1)
+      .border_color(t.border)
+      .child(div().absolute().left(14).top(PIN_TOP).bottom(0).w(2).bg(this.barColor(t, m)))
+      .child(
+        v_flex()
+          .id("pin-who")
+          .absolute()
+          .top(0)
+          .bottom(0)
+          .left(14)
+          .right(72)
+          .pt(PIN_TOP)
+          .pl(10)
+          .overflow_hidden()
+          .cursor_pointer()
+          .tooltip("Go to the start of this message")
+          .on_click((_e, cx) => this.jump(i, cx))
+          .child(this.renderWho(t, m, Date.now(), "pin-")),
+      )
+      .child(
+        h_flex()
+          .absolute()
+          .top(0)
+          .bottom(0)
+          .right(4)
+          .items_center()
+          .gap(2)
+          .child(div().mr(2).text_size(11).text_color(t.dim).child(`${i + 1}/${n}`))
+          .when(i > 0, (el) => el.child(arrow("pin-prev", "mods/collabs/chevron-up.svg", i - 1, "Previous message")))
+          .when(i < n - 1, (el) => el.child(arrow("pin-next", "mods/workspace-chrome/chevron-down.svg", i + 1, "Next message"))),
+      );
   }
 
   // The round button over the chat's bottom right corner while it is
@@ -755,7 +1044,10 @@ export class Pane {
 
   renderFoot(t, c) {
     const closed = c.status === "done" || c.status === "canceled";
-    const r = !closed && this.resumable && !this.agentOn(c.link) && !this.running(this.resumable.session) ? this.resumable : null;
+    // With an agent of mine already on the collab here, joining means adding
+    // another, so the button says so and is not the main action.
+    const on = this.agentOn(c.link);
+    const r = !closed && this.resumable && !on && !this.running(this.resumable.session) ? this.resumable : null;
     const strong = (id, onClick, accent) =>
       div()
         .id(id)
@@ -806,7 +1098,11 @@ export class Pane {
           )
           .when(!closed, (el) =>
             el
-              .child(strong("act-join", () => openJoin(c.link), !r).child("Join…"))
+              .child(
+                strong("act-join", () => openJoin(c.link), !r && !on)
+                  .when(on, (el) => el.tooltip("Start another agent on this collab"))
+                  .child(on ? "Add agent…" : "Join…"),
+              )
               .child(button("act-done", "Close…", "done"))
               .child(button("act-cancel", "Cancel…", "cancel")),
           )

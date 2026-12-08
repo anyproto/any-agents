@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -315,4 +315,132 @@ test("parseClaudeCatalog, parseAgyModels, agentArgv, and agentLaunch", async () 
     argv: ["claude", "--model", "claude-opus-5-5"],
     task: "Join collab L",
   });
+});
+
+test("isLong: taller than 320 px or 0.6 of the chat, whichever is more", () => {
+  assert.equal(isLong(330, 0), true);
+  assert.equal(isLong(310, 0), false);
+  assert.equal(isLong(400, 800), false); // limit 480
+  assert.equal(isLong(500, 800), true);
+});
+
+const lines = (n, p = "l") => Array.from({ length: n }, (_, i) => `${p}${i + 1}`).join("\n");
+
+test("foldCode: short blocks and plain text come back unchanged", () => {
+  const s = "intro\n```js\n" + lines(15) + "\n```\nafter";
+  assert.equal(foldCode(s, "m", new Set()), s);
+  assert.equal(foldCode("no code", "m", new Set()), "no code");
+});
+
+test("foldCode: a long block shows 8 lines and how many more", () => {
+  const s = "intro\n```go\n" + lines(20) + "\n```\nafter";
+  assert.equal(foldCode(s, "m", new Set()), "intro\n```go\n" + lines(8) + "\n```\n[▸ Show 12 more lines](collab-fold:m/0)\n\nafter");
+});
+
+test("foldCode: an opened block shows every line and Show less", () => {
+  const s = "```\n" + lines(20) + "\n```";
+  assert.equal(foldCode(s, "m", new Set(["m/0"])), s + "\n[▴ Show less](collab-fold:m/0)\n");
+});
+
+test("foldCode: keys count folding blocks only; ~~~ and longer closing fences work", () => {
+  const s = ["```", lines(20, "a"), "```", "```", "short", "```", "~~~~py", lines(16, "b"), "~~~~~", "end"].join("\n");
+  const out = foldCode(s, "m", new Set());
+  assert.match(out, /Show 12 more lines\]\(collab-fold:m\/0\)/);
+  assert.match(out, /Show 8 more lines\]\(collab-fold:m\/1\)/);
+  assert.match(out, /```\nshort\n```/);
+  assert.match(out, /~~~~py\nb1\n[\s\S]*b8\n~~~~~\n\[▸/);
+  assert.doesNotMatch(out, /b9/);
+});
+
+test("foldCode: indented, unclosed and backtick-info fences are left alone", () => {
+  for (const s of ["- item\n  ```\n" + lines(20) + "\n  ```", "```\n" + lines(20), "```a`b\n" + lines(20) + "\n```"]) {
+    assert.equal(foldCode(s, "m", new Set()), s);
+  }
+});
+
+test("pinFor: a bar once the header is PIN_TOP from the top, its text where the header was", () => {
+  // tops: 8, 518, 568; a header hands over at top - PIN_TOP
+  const h = [500, 40, 300];
+  assert.equal(PIN_TOP, 4);
+  assert.equal(pinFor(h, 0), null);
+  assert.equal(pinFor(h, 4), null); // the header is exactly where the bar's text would be
+  assert.deepEqual(pinFor(h, 5), { index: 0, y: 0 });
+  assert.deepEqual(pinFor(h, 100), { index: 0, y: 0 });
+  assert.deepEqual(pinFor(h, 600), { index: 2, y: 0 });
+});
+
+test("pinFor: the next header pushes the bar up and takes over where it stands", () => {
+  const h = [500, 40, 300];
+  assert.deepEqual(pinFor(h, 500), { index: 0, y: 518 - PIN_TOP - 500 - PIN_H });
+  assert.deepEqual(pinFor(h, 510), { index: 0, y: 518 - PIN_TOP - 510 - PIN_H });
+  assert.equal(pinFor(h, 514), null);
+  assert.deepEqual(pinFor(h, 515), { index: 1, y: 0 });
+});
+
+test("pinFor: unknown heights give no bar", () => {
+  assert.equal(pinFor([], 100), null);
+  assert.equal(pinFor([undefined, 300], 400), null);
+  assert.deepEqual(pinFor([300, undefined], 100), { index: 0, y: 0 });
+  assert.equal(CHAT_PAD, 8);
+  assert.equal(CHAT_GAP, 10);
+});
+
+test("authorColors: an account keeps its own hue unless one before it in the chat has it", () => {
+  assert.equal(AUTHOR_HUES.length, 12);
+  assert.equal(hueOf("acct-x", 12), hueOf("acct-x", 12));
+  const ids = Array.from({ length: 50 }, (_, i) => "acct" + i);
+  const own = (id) => hueOf(id, 12);
+  const a = ids[0];
+  const b = ids.find((id) => id !== a && own(id) === own(a));
+  const c = ids.find((id) => own(id) !== own(a) && own(id) !== (own(a) + 1) % 12);
+  const m = (creator, agent) => ({ creator, agent: agent ? { name: agent } : undefined });
+  const colors = authorColors([m(c), m(a, "Claude 🐪 (Alex)"), m(a), m(b)]);
+  assert.equal(colors.get(c), AUTHOR_HUES[own(c)]);
+  assert.equal(colors.get(a), AUTHOR_HUES[own(a)]); // agent and member messages share the account's hue
+  assert.equal(colors.get(b), AUTHOR_HUES[(own(a) + 1) % 12]); // the clash moves b on
+  assert.equal(colors.size, 3);
+  assert.equal(authorColors([m(b)]).get(b), AUTHOR_HUES[own(b)]); // alone, b gets its own back
+  const many = Array.from({ length: 14 }, (_, i) => m("u" + i));
+  const all = authorColors(many);
+  assert.equal(new Set([...all.values()].slice(0, 12)).size, 12);
+  assert.equal(all.get("u13"), AUTHOR_HUES[own("u13")]); // past the palette, own hues again
+});
+
+test("authorColors: my account, my agents too, is always the accent; others use the palette given", () => {
+  const m = (creator, agent) => ({ creator, agent: agent ? { name: agent } : undefined });
+  const pal = ["ansi1", "ansi2", "ansi3"];
+  const colors = authorColors([m("ME", "Claude 🐪 (Alex)"), m("acct1"), m("ME")], "ME", pal);
+  assert.equal(colors.get("ME"), "accent");
+  assert.equal(colors.get("acct1"), pal[hueOf("acct1", 3)]);
+  assert.equal(colors.size, 2);
+});
+
+test("authorPalette: drops hues like the accent and repeats of kept ones", () => {
+  // atom-one-dark: bright colors repeat the normal ones; accent close to blue
+  const ansi = ["#454c59", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf", "#767676", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf"];
+  const t = { accent: "#5aa9e6", ...Object.fromEntries(ansi.map((c, i) => ["ansi" + i, c])) };
+  assert.deepEqual(authorPalette(t), ["ansi2", "ansi5", "ansi3", "ansi1"]); // cyan is too near the accent
+  assert.deepEqual(authorPalette({ accent: "#ffffff" }), AUTHOR_HUES); // no usable colors: leave the list as is
+});
+
+test("closeColors: near #rrggbb colors are close, others and non-hex are not", () => {
+  assert.equal(closeColors("#61afef", "#5aa9e6"), true);
+  assert.equal(closeColors("#61afef", "#e06c75"), false);
+  assert.equal(closeColors("#61afef", "accent"), false);
+});
+
+test("bodyHeight: the request's natural height, up to the divider with messages, nearly all without", () => {
+  // with messages: natural up to the split, leaving the chat 100 px (+7 for the divider)
+  assert.equal(bodyHeight(120, 240, 800, true), 120);
+  assert.equal(bodyHeight(900, 240, 800, true), 240);
+  assert.equal(bodyHeight(900, 600, 500, true), 500 - 7 - 100);
+  // no messages: natural, up to all but one line for "No messages yet."
+  assert.equal(bodyHeight(2000, 240, 800, false), 800 - 7 - 36);
+  assert.equal(bodyHeight(120, 240, 800, false), 120);
+  // nothing measured yet: the split
+  assert.equal(bodyHeight(null, 240, 0, true), 240);
+  assert.equal(bodyHeight(null, 240, 0, false), 240);
+  assert.equal(bodyHeight(null, 240, 800, false), 800 - 7 - 36);
+  // never below the minimum
+  assert.equal(bodyHeight(10, 240, 800, true), SPLIT_MIN);
 });

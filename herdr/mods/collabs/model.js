@@ -229,6 +229,139 @@ export function agentLabel(name) {
 // "Seen by 🐪 Sam · 🐱 Alex" for reactionsOf's list.
 export const seenBy = (reactions, name) => "Seen by " + reactions.map((r) => `${r.emoji} ${r.by.map(name).join(", ")}`).join(" · ");
 
+// A message body taller than this folds: at least FOLD_MIN px, more in a tall
+// chat. A viewport of 0 (not laid out yet) leaves FOLD_MIN.
+export const FOLD_MIN = 320;
+export const FOLD_SHARE = 0.6;
+export const isLong = (height, viewport) => height > Math.max(FOLD_MIN, FOLD_SHARE * (viewport || 0));
+
+// Fenced code blocks of at least CODE_LONG lines show CODE_KEEP of them and a
+// link that opens the rest. Only fences at column 0 count: one indented
+// under a list item or a quote is left alone, since the link line would
+// break out of it. Unclosed fences are left alone too.
+export const CODE_LONG = 16;
+export const CODE_KEEP = 8;
+export function foldCode(text, id, open) {
+  const src = (text ?? "").split("\n");
+  const out = [];
+  let k = 0;
+  let changed = false;
+  for (let i = 0; i < src.length; i++) {
+    const f = /^(`{3,}|~{3,})(.*)$/.exec(src[i]);
+    if (!f || (f[1][0] === "`" && f[2].includes("`"))) {
+      out.push(src[i]);
+      continue;
+    }
+    const close = new RegExp(`^${f[1][0] === "`" ? "`" : "~"}{${f[1].length},}\\s*$`);
+    let j = i + 1;
+    while (j < src.length && !close.test(src[j])) j++;
+    if (j >= src.length) {
+      out.push(...src.slice(i));
+      break;
+    }
+    const body = src.slice(i + 1, j);
+    if (body.length < CODE_LONG) {
+      out.push(...src.slice(i, j + 1));
+    } else {
+      const key = `${id}/${k++}`;
+      changed = true;
+      if (open?.has(key)) out.push(...src.slice(i, j + 1), `[▴ Show less](collab-fold:${key})`, "");
+      else out.push(src[i], ...body.slice(0, CODE_KEEP), src[j], `[▸ Show ${body.length - CODE_KEEP} more lines](collab-fold:${key})`, "");
+    }
+    i = j;
+  }
+  return changed ? out.join("\n") : text;
+}
+
+// The chat list's padding and gap, the pinned header's height, and where
+// its text starts in it: the pin works out where each message starts from
+// these and the measured heights.
+export const CHAT_PAD = 8;
+export const CHAT_GAP = 10;
+export const PIN_H = 26;
+export const PIN_TOP = 4;
+
+// Which message's header to pin over the chat, scrolled `offset` down, and
+// how far up the next message has pushed it (y <= 0). A header hands over to
+// the bar when it reaches PIN_TOP from the chat's top, where the bar's text
+// sits, so the text does not move; the next header pushes the bar out as it
+// comes up to that line. Null before the first hand-over, or when a height
+// above is unknown.
+export function pinFor(heights, offset) {
+  let top = CHAT_PAD;
+  for (let i = 0; i < heights.length; i++) {
+    const h = heights[i];
+    if (h === undefined) return null;
+    const next = top + h + CHAT_GAP;
+    if (offset < next - PIN_TOP) {
+      if (offset <= top - PIN_TOP) return null;
+      const y = Math.min(0, next - PIN_TOP - offset - PIN_H);
+      return y <= -PIN_H ? null : { index: i, y };
+    }
+    top = next;
+  }
+  return null;
+}
+
+// The theme colors a message's left bar takes, one per account: the
+// terminal palette's colors and then their bright variants, never grey.
+export const AUTHOR_HUES = ["ansi4", "ansi2", "ansi5", "ansi3", "ansi6", "ansi1", "ansi12", "ansi10", "ansi13", "ansi11", "ansi14", "ansi9"];
+
+// An account's own place in a palette of n hues, the same in every chat:
+// FNV-1a of its id.
+export function hueOf(id, n) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < (id ?? "").length; i++) h = Math.imul(h ^ id.charCodeAt(i), 0x01000193);
+  return (h >>> 0) % n;
+}
+
+// Whether two #rrggbb colors look alike (RGB distance under 60); false
+// for anything else.
+export function closeColors(a, b) {
+  const rgb = (c) => (/^#[0-9a-f]{6}$/i.test(c ?? "") ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : null);
+  const x = rgb(a);
+  const y = rgb(b);
+  return Boolean(x && y) && Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]) < 60;
+}
+
+// The AUTHOR_HUES a theme `t` can give other accounts: those that look
+// like neither its accent (the user's own) nor a hue kept before them, since
+// some themes repeat the normal colors as the bright ones.
+export function authorPalette(t) {
+  const kept = [];
+  for (const k of AUTHOR_HUES) {
+    if (!/^#[0-9a-f]{6}$/i.test(t[k] ?? "") || closeColors(t[k], t.accent)) continue;
+    if (kept.some((j) => closeColors(t[j], t[k]))) continue;
+    kept.push(k);
+  }
+  return kept.length ? kept : AUTHOR_HUES;
+}
+
+// Account id → theme color key for a chat. `me`, the user's account (their
+// agents' messages too), is always "accent". Every other account takes its
+// own hue in `palette` unless an account that wrote earlier in the chat holds
+// it; then it takes the next free one, so accounts never share a color while
+// the palette lasts, and earlier ones never change. An agent's messages are
+// its member's account.
+export function authorColors(msgs, me, palette = AUTHOR_HUES) {
+  const out = new Map();
+  const taken = new Set();
+  const n = palette.length;
+  for (const m of msgs) {
+    const id = m.creator ?? "";
+    if (out.has(id)) continue;
+    if (me && id === me) {
+      out.set(id, "accent");
+      continue;
+    }
+    let hue = hueOf(id, n);
+    for (let k = 0; k < n && taken.has(hue); k++) hue = (hue + 1) % n;
+    taken.add(hue);
+    out.set(id, palette[hue]);
+  }
+  return out;
+}
+
 // "3m", "2h", "5d" since `ms`.
 export function ago(ms, now) {
   if (!ms) return "";
@@ -398,4 +531,21 @@ export function agentLaunch(agentKey, run, { model = "", task = "" } = {}) {
   const argv = agentArgv(run, model);
   if (agentKey === "antigravity" && task) return { argv: [...argv, "-i", task], task: "" };
   return { argv, task };
+}
+
+// The request above the chat: how tall it is drawn. `natural` is its
+// measured height (null before layout), `split` where the user dragged the
+// divider, `space` the height the request, the divider and the chat share
+// (0 before layout). With messages it takes its natural height up to the
+// split, leaving the chat CHAT_MIN; with none it takes its natural height up
+// to all but a line for "No messages yet.".
+export const SPLIT_MIN = 48;
+export const DIVIDER_H = 7;
+const CHAT_MIN = 100;
+const EMPTY_CHAT = 36;
+export function bodyHeight(natural, split, space, hasMessages) {
+  let h = hasMessages ? Math.min(split, natural ?? split) : (natural ?? Infinity);
+  if (space) h = Math.min(h, space - DIVIDER_H - (hasMessages ? CHAT_MIN : EMPTY_CHAT));
+  if (!Number.isFinite(h)) h = split;
+  return Math.max(SPLIT_MIN, Math.round(h));
 }

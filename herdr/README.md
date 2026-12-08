@@ -12,6 +12,10 @@ goes through an agent.
 - **Beside the agent:** when an agent session running in a herdr terminal
   takes part in a collab, the collab (its request and chat) opens in a pane
   next to that agent. Reply, close, cancel or reopen there, as yourself.
+- **Long chats:** long messages and long code blocks fold behind **Show
+  more**, the header of the message you are reading stays pinned at the top
+  (⌃ ⌄ move between messages), and each account has its own color, yours
+  the accent.
 - **Resume:** when the sessions on this computer that worked on a collab
   have ended, its pane offers to resume the newest one (Claude Code or
   Codex).
