@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -443,4 +443,20 @@ test("bodyHeight: the request's natural height, up to the divider with messages,
   assert.equal(bodyHeight(null, 240, 800, false), 800 - 7 - 36);
   // never below the minimum
   assert.equal(bodyHeight(10, 240, 800, true), SPLIT_MIN);
+});
+
+test("topOf: where message i starts, from the heights above it", () => {
+  assert.equal(topOf([500, 40, 300], 0), 8);
+  assert.equal(topOf([500, 40, 300], 2), 8 + 500 + 10 + 40 + 10);
+  assert.equal(topOf([500, undefined, 300], 2), null);
+});
+
+test("anchorFor: a zero-height child that GPUI's smallest scroll brings to the wanted position", () => {
+  // view 600 of 2000 (scrolls up to 1400), now at 100
+  assert.equal(anchorFor(700, 100, 600, 2000), 700 + 600); // below: its bottom edge meets the view's
+  assert.equal(anchorFor(50, 100, 600, 2000), 50); // above: its top edge meets the view's
+  assert.equal(anchorFor(100, 100, 600, 2000), null); // already there
+  assert.equal(anchorFor(1900, 100, 600, 2000), 2000); // past the end: the end, never beyond the content
+  assert.equal(anchorFor(-20, 100, 600, 2000), 0);
+  assert.equal(anchorFor(300, 0, 600, 400), null); // nothing to scroll
 });

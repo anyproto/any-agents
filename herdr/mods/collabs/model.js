@@ -303,6 +303,29 @@ export function pinFor(heights, offset) {
   return null;
 }
 
+// Where message i starts in the chat, from the heights above it; null when
+// one of them is unknown.
+export function topOf(heights, i) {
+  let top = CHAT_PAD;
+  for (let k = 0; k < i; k++) {
+    if (heights[k] === undefined) return null;
+    top += heights[k] + CHAT_GAP;
+  }
+  return top;
+}
+
+// A plain scroll area only scrolls to a child, by the smallest scroll that
+// shows it: one below meets the view's bottom edge, one above its top edge.
+// So to scroll to `to` (from `current`, a `viewport` tall view of `content`)
+// a zero-height child goes where that scroll lands it: a view's height below
+// `to` when going down, at `to` going up. Clamped to the content, so it never
+// makes the area taller; null when the chat is there already.
+export function anchorFor(to, current, viewport, content) {
+  const y = Math.min(Math.max(0, to), Math.max(0, content - viewport));
+  if (Math.abs(y - current) < 1) return null;
+  return y > current ? y + viewport : y;
+}
+
 // The theme colors a message's left bar takes, one per account: the
 // terminal palette's colors and then their bright variants, never grey.
 export const AUTHOR_HUES = ["ansi4", "ansi2", "ansi5", "ansi3", "ansi6", "ansi1", "ansi12", "ansi10", "ansi13", "ansi11", "ansi14", "ansi9"];

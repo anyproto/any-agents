@@ -11,7 +11,7 @@ import { div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, bodyHeight, SPLIT_MIN, DIVIDER_H, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
+import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
 import { openJoin, startAgent, SHOW_KEY } from "./open.js";
 import { findResumable } from "./resume.js";
@@ -106,6 +106,8 @@ export class Pane {
     this.watchY = -1;
     this.watchAt = 0;
     this.held = false; // a button is down on the chat (a scrollbar drag)
+    this.anchorY = null; // where jump's zero-height child sits, while it scrolls there
+    this.anchorAt = 0;
     this.bodyScroll = ScrollHandle.new();
     this.bodyNat = null; // the request's natural height, logical px
     this.space = 0; // the height the request, the divider and the chat share
@@ -379,12 +381,27 @@ export class Pane {
     if (cx) this.watchScroll(cx);
   }
 
-  // Scrolls to the start of message i (GPUI shows a message taller than the
-  // chat from its top) and leaves following the end.
+  // Scrolls message i's header just past where the pinned header takes it
+  // over, so it lands pinned (its text where the header's was, the chevrons
+  // there for the next press), and leaves following the end.
+  // GPUI scrolls a plain area only to a child, by the smallest scroll, which
+  // would leave a message below at the bottom edge, or not move to one in
+  // view; so a zero-height child is put where that scroll lands the chat
+  // (see anchorFor) and scrolled to, after the last child.
   jump(i, cx) {
-    const n = this.messages.size;
-    if (i < 0 || i >= n) return;
-    this.scroll.scroll_to_item(i);
+    const msgs = thread(this.messages.values());
+    if (i < 0 || i >= msgs.length) return;
+    const s = this.scroll;
+    const top = topOf(msgs.map((m) => this.sizes.get(m.id)?.msg), i);
+    if (top === null) s.scroll_to_item(i);
+    else {
+      const a = anchorFor(top - PIN_TOP + 2, scrolledY(s), s.viewport_size().height, s.content_size().height);
+      if (a !== null) {
+        this.anchorY = a;
+        this.anchorAt = Date.now();
+        s.scroll_to_item(msgs.length + 1);
+      }
+    }
     this.end = false;
     this.watchScroll(cx);
     cx.notify();
@@ -411,6 +428,11 @@ export class Pane {
         this.watchY = y;
         this.watchAt = Date.now();
         if (this.settle()) cx.notify();
+      }
+      // jump's child has done its work once the next frame has scrolled.
+      if (this.anchorY !== null && Date.now() - this.anchorAt > 150) {
+        this.anchorY = null;
+        cx.notify();
       } else if (!this.held && Date.now() - this.watchAt > WATCH_IDLE) {
         this.watch.cancel();
         this.watch = null;
@@ -926,7 +948,9 @@ export class Pane {
           : [div().text_size(12).text_color(t.dim).child("No messages yet.")],
       )
       // The end marker toEnd scrolls to: the child after the last message.
-      .child(div().id("chat-end").flex_none().w_full().h(0));
+      .child(div().id("chat-end").flex_none().w_full().h(0))
+      // jump's marker, after it.
+      .when(this.anchorY !== null, (el) => el.child(div().id("chat-anchor").absolute().top(this.anchorY).left(0).w(1).h(0)));
   }
 
   // The header of the message the chat's top is in, pinned over the chat
