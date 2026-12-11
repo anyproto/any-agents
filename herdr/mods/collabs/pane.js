@@ -11,9 +11,9 @@ import { div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
+import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, closeTab, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
-import { openJoin, startAgent, SHOW_KEY } from "./open.js";
+import { openJoin, startAgent, SHOW_KEY, closedIn, setClosed } from "./open.js";
 import { findResumable } from "./resume.js";
 import { errorLine } from "./ui.js";
 
@@ -78,8 +78,12 @@ function openUrl(url) {
 
 export class Pane {
   init(cx) {
-    this.links = (props()?.collabs ?? []).filter((l) => parseLink(l));
+    // The collabs it opened with, but those closed here since (see the end).
+    const opened = (props()?.collabs ?? []).filter((l) => parseLink(l));
+    const closed = closedIn(props()?.tab);
+    this.links = opened.filter((l) => !closed.includes(l));
     this.at = 0;
+    this.hoverPick = -1; // the picker entry under the pointer
     this.live = new Live();
     this.rows = new Map();
     this.messages = new Map();
@@ -124,6 +128,10 @@ export class Pane {
     this.naming = false;
     this.split = Number(shared(SPLIT_KEY)) || 240;
     this.drag = null;
+    // With the collabs of this tab's agents; when everything was closed
+    // here, the ones it opened with (a pane always shows one).
+    if (!checking()) this.syncLinks();
+    if (!this.links.length) this.links = opened;
     if (checking() || !this.links.length) return;
     this.findPane();
     this.live.start(cx, (cx) => cx.notify(), { collabs: false, sessions: false, connected: (cx) => this.open(cx) });
@@ -135,8 +143,7 @@ export class Pane {
   takeShow(cx) {
     const show = shared(SHOW_KEY);
     if (!show || show.n === this.lastShow) return;
-    const tab = props()?.tab ?? panes().find((p) => p.pane === this.findPane())?.tab;
-    if (show.tab !== tab || !parseLink(show.link)) return;
+    if (show.tab !== this.tabId() || !parseLink(show.link)) return;
     this.lastShow = show.n;
     if (!this.links.includes(show.link)) this.links.push(show.link);
     const at = this.links.indexOf(show.link);
@@ -163,14 +170,34 @@ export class Pane {
     });
   }
 
-  // Collabs the agents of this tab joined since the pane opened. Called from
-  // render: setShared re-renders every mod, so nothing polls. Only appends
-  // to the picker; the shown collab and its subscriptions stay.
+  // Collabs the agents of this tab joined since the pane opened, but those
+  // closed here. Called from render: setShared re-renders every mod, so
+  // nothing polls. Only appends to the picker; the shown collab and its
+  // subscriptions stay.
   syncLinks() {
-    const tab = props()?.tab ?? panes().find((p) => p.pane === this.findPane())?.tab;
+    const tab = this.tabId();
+    const closed = closedIn(tab);
     for (const l of (shared(TABS_KEY) ?? {})[tab] ?? []) {
-      if (parseLink(l) && !this.links.includes(l)) this.links.push(l);
+      if (parseLink(l) && !this.links.includes(l) && !closed.includes(l)) this.links.push(l);
     }
+  }
+
+  // The herdr tab this pane is in.
+  tabId() {
+    return props()?.tab ?? panes().find((p) => p.pane === this.findPane())?.tab;
+  }
+
+  // Closes collab i of the picker (never the last one): it stays closed in
+  // this tab until it is opened here again (sidebar, inbox, a link).
+  closePick(i, cx) {
+    if (this.links.length < 2 || !this.links[i]) return;
+    setClosed(this.tabId(), this.links[i], true);
+    const r = closeTab(this.links, this.at, i);
+    this.links = r.links;
+    this.at = r.at;
+    this.hoverPick = -1;
+    if (r.moved) this.open(cx);
+    cx.notify();
   }
 
   // herdr does not tell a pane mod its pane. A split focuses the new pane, so
@@ -566,6 +593,7 @@ export class Pane {
     }
     const target = parseLink(url);
     if (target && this.live.space(target.space)) {
+      setClosed(this.tabId(), url, false);
       const i = this.links.indexOf(url);
       if (i >= 0) this.at = i;
       else {
@@ -674,28 +702,58 @@ export class Pane {
       .flex_wrap()
       .border_b(1)
       .border_color(t.border)
-      .children(
-        this.links.map((l, i) =>
-          div()
-            .id(`pick-${i}`)
-            .flex_none()
-            .px(8)
-            .py(2)
-            .rounded(5)
-            .text_size(11.5)
-            .cursor_pointer()
-            .bg(i === this.at ? t.selected : t.background)
-            .text_color(i === this.at ? t.foreground : t.muted)
-            .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => {
-              this.at = i;
-              this.open(cx);
-            })
-            .max_w(260)
-            .truncate()
-            .tooltip(this.names.get(l) ?? l)
-            .child(this.names.get(l) ?? "…"),
-        ),
+      .children(this.links.map((l, i) => this.renderPick(t, l, i)));
+  }
+
+  // One collab of the picker: a click shows it, its × (on the shown one and
+  // under the pointer) or a middle click closes it.
+  renderPick(t, l, i) {
+    const on = i === this.at;
+    return h_flex()
+      .id(`pick-${i}`)
+      .flex_none()
+      .max_w(260)
+      .items_center()
+      .gap(2)
+      .pl(8)
+      .pr(3)
+      .py(2)
+      .rounded(5)
+      .text_size(11.5)
+      .cursor_pointer()
+      .bg(on ? t.selected : t.background)
+      .text_color(on ? t.foreground : t.muted)
+      .hover((s) => s.bg(t.hover))
+      .on_hover((hovered, cx) => {
+        const v = hovered ? i : this.hoverPick === i ? -1 : this.hoverPick;
+        if (v === this.hoverPick) return;
+        this.hoverPick = v;
+        cx.notify();
+      })
+      .on_click((_e, cx) => {
+        this.at = i;
+        this.open(cx);
+      })
+      .on_mouse_up("middle", (_e, cx) => this.closePick(i, cx))
+      .tooltip(this.names.get(l) ?? l)
+      .child(div().min_w(0).truncate().child(this.names.get(l) ?? "…"))
+      .child(
+        h_flex()
+          .id(`pick-x-${i}`)
+          .size(16)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(4)
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.border).text_color(t.foreground))
+          .when(!on && this.hoverPick !== i, (el) => el.invisible())
+          .tooltip("Close")
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.closePick(i, cx);
+          })
+          .child(svg("mods/pane/close.svg").size(11)),
       );
   }
 

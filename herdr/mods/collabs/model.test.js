@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -459,4 +459,30 @@ test("anchorFor: a zero-height child that GPUI's smallest scroll brings to the w
   assert.equal(anchorFor(1900, 100, 600, 2000), 2000); // past the end: the end, never beyond the content
   assert.equal(anchorFor(-20, 100, 600, 2000), 0);
   assert.equal(anchorFor(300, 0, 600, 400), null); // nothing to scroll
+});
+
+test("closeTab keeps the shown collab, or shows a neighbor", () => {
+  const l = ["a", "b", "c"];
+  assert.deepEqual(closeTab(l, 1, 0), { links: ["b", "c"], at: 0, moved: false }); // left of the shown one
+  assert.deepEqual(closeTab(l, 1, 2), { links: ["a", "b"], at: 1, moved: false }); // right of it
+  assert.deepEqual(closeTab(l, 1, 1), { links: ["a", "c"], at: 1, moved: true }); // the shown one: its right neighbor
+  assert.deepEqual(closeTab(l, 2, 2), { links: ["a", "b"], at: 1, moved: true }); // the shown, last one: its left neighbor
+});
+
+test("markClosed per tab", () => {
+  let all = markClosed(null, "t1", "a", true);
+  all = markClosed(all, "t1", "b", true);
+  all = markClosed(all, "t2", "a", true);
+  assert.deepEqual(all, { t1: ["a", "b"], t2: ["a"] });
+  all = markClosed(all, "t1", "a", true); // again: moves to the newest
+  assert.deepEqual(all.t1, ["b", "a"]);
+  all = markClosed(all, "t2", "a", false); // opened again; the tab's list goes when empty
+  assert.deepEqual(all, { t1: ["b", "a"] });
+  const before = { t1: ["x"] };
+  markClosed(before, "t1", "y", true);
+  assert.deepEqual(before, { t1: ["x"] }); // the shared value is not changed in place
+  let many = null;
+  for (let i = 0; i < CLOSED_PER_TAB + 5; i++) many = markClosed(many, "t", `l${i}`, true);
+  assert.equal(many.t.length, CLOSED_PER_TAB);
+  assert.equal(many.t[0], "l5");
 });

@@ -1,8 +1,19 @@
 // Opening the mod's dialogs and panes, from any part of it.
 
-import { openOverlay, run, panes, focused, setShared } from "herdr";
+import { openOverlay, run, panes, focused, shared, setShared } from "herdr";
+import { markClosed } from "./model.js";
 
 export const SHOW_KEY = "collabs.show"; // { tab, link, n }: a tab's collab pane shows link
+const CLOSED_KEY = "collabs.closed"; // tab id → collabs closed in its collab pane
+
+// The collabs closed in a tab's collab pane: its agents don't bring them back.
+export const closedIn = (tab) => (tab ? (shared(CLOSED_KEY) ?? {})[tab] ?? [] : []);
+
+// Marks link closed (or open again) in a tab's collab pane.
+export function setClosed(tab, link, closed) {
+  if (!tab || closedIn(tab).includes(link) === closed) return;
+  setShared(CLOSED_KEY, markClosed(shared(CLOSED_KEY), tab, link, closed));
+}
 
 const sleep = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
 
@@ -16,9 +27,10 @@ export function openInbox() {
 
 // Shows a collab in a tab (default: the focused one): in its collab pane
 // when it has one (one pane per tab), else in a new pane beside `at.pane`
-// (default: the focused pane).
+// (default: the focused pane). A collab closed in that pane comes back.
 export function showCollab(link, at = null) {
   const tab = at?.tab ?? focused()?.tab;
+  setClosed(tab, link, false);
   if (panes().some((p) => p.mod === "collabs" && p.tab === tab)) setShared(SHOW_KEY, { tab, link, n: Date.now() });
   else run("pane.split", { ...(at?.pane ? { pane: at.pane } : {}), direction: "right", mod: "collabs", props: { part: "pane", collabs: [link], tab } });
 }

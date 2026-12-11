@@ -174,6 +174,29 @@ export function parseLink(link) {
   return m ? { space: m[1], id: m[2] } : null;
 }
 
+// Closing collab i of a pane's picker, which shows `at`: the links left and
+// the one shown now. Another collab closing keeps the shown one; the shown
+// one closing shows its right neighbor (the left one when it was last).
+// `moved`: the shown collab changed.
+export function closeTab(links, at, i) {
+  const rest = links.filter((_, k) => k !== i);
+  if (i !== at) return { links: rest, at: i < at ? at - 1 : at, moved: false };
+  return { links: rest, at: Math.min(i, rest.length - 1), moved: true };
+}
+
+// The collabs closed in each tab's collab pane (tab id → links), so the
+// agents of that tab don't bring them back: `closed` adds `link` to the
+// tab's list, false takes it out. The newest 50 per tab are kept.
+export const CLOSED_PER_TAB = 50;
+export function markClosed(all, tab, link, closed) {
+  const out = { ...(all ?? {}) };
+  const list = (out[tab] ?? []).filter((l) => l !== link);
+  if (closed) list.push(link);
+  if (list.length) out[tab] = list.slice(-CLOSED_PER_TAB);
+  else delete out[tab];
+  return out;
+}
+
 // The property patch for a user's close or reopen decision, as any-agents
 // writes it (`closeCollab`, `collab reopen`). Keys are the space's
 // property ids; values the server's shapes.
