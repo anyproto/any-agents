@@ -418,6 +418,39 @@ export function ago(ms, now) {
   return `${Math.round(h / 24)}d`;
 }
 
+// Your turn: an in-progress collab of mine whose newest message someone
+// else wrote at least TURN_MS ago, and nobody on my side answered (my agents
+// sign as me). The sidebar marks it in place; the order stays, since a
+// pause may be on purpose.
+export const TURN_MS = 30 * 60 * 1000;
+
+// The newest of a chat query's records: its author and time, or null.
+export function lastMessage(records) {
+  let last = null;
+  for (const m of records ?? []) {
+    const at = when(m?.createdAt) ?? 0;
+    if (m?.creator && (!last || at > last.at)) last = { creator: m.creator, at };
+  }
+  return last;
+}
+
+// Since when the collab has waited on me (that message's time), or 0.
+export function turnSince(c, last, me, now) {
+  if (c?.status !== "in_progress" || !last?.at || !me || last.creator === me) return 0;
+  return now - last.at >= TURN_MS ? last.at : 0;
+}
+
+// When the next of `lasts` becomes my turn, or null: a render then.
+export function nextTurn(lasts, me, now) {
+  let next = null;
+  for (const l of lasts) {
+    if (!l?.at || l.creator === me) continue;
+    const at = l.at + TURN_MS;
+    if (at > now && (next === null || at < next)) next = at;
+  }
+  return next;
+}
+
 // "git@github.com:anyproto/any-store.git" or "https://…/any-store" → "any-store"
 export function repoNameFromUrl(url) {
   const m = /([^/:]+?)(?:\.git)?\/?$/.exec((url ?? "").trim());

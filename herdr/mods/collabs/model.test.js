@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -518,4 +518,37 @@ test("markClosed per tab", () => {
   for (let i = 0; i < CLOSED_PER_TAB + 5; i++) many = markClosed(many, "t", `l${i}`, true);
   assert.equal(many.t.length, CLOSED_PER_TAB);
   assert.equal(many.t[0], "l5");
+});
+
+test("lastMessage: the newest record by its time", () => {
+  const m = (creator, iso) => ({ creator, createdAt: { $date: iso } });
+  assert.equal(lastMessage([]), null);
+  assert.equal(lastMessage(undefined), null);
+  assert.deepEqual(lastMessage([m("A", "2026-12-11T10:00:00Z"), m("B", "2026-12-11T12:00:00Z"), m("C", "2026-12-11T11:00:00Z")]), {
+    creator: "B",
+    at: Date.parse("2026-12-11T12:00:00Z"),
+  });
+  assert.equal(lastMessage([{ createdAt: { $date: "2026-12-11T10:00:00Z" } }]), null); // no author
+});
+
+test("turnSince: in progress, someone else wrote last, TURN_MS ago", () => {
+  const now = Date.parse("2026-12-11T12:00:00Z");
+  const c = { status: "in_progress" };
+  const them = (minAgo) => ({ creator: "CH", at: now - minAgo * 60000 });
+  assert.equal(TURN_MS, 30 * 60000);
+  assert.equal(turnSince(c, them(30), ME, now), now - 30 * 60000);
+  assert.equal(turnSince(c, them(29), ME, now), 0); // not yet
+  assert.equal(turnSince(c, { creator: ME, at: now - 3600000 }, ME, now), 0); // I (or my agent) wrote last
+  assert.equal(turnSince({ status: "request" }, them(60), ME, now), 0);
+  assert.equal(turnSince({ status: "done" }, them(60), ME, now), 0);
+  assert.equal(turnSince(c, null, ME, now), 0); // no message yet, or not fetched
+  assert.equal(turnSince(c, them(60), null, now), 0); // who I am is not known yet
+});
+
+test("nextTurn: the soonest time a message of someone else turns 30 minutes old", () => {
+  const now = Date.parse("2026-12-11T12:00:00Z");
+  const at = (minAgo, creator = "CH") => ({ creator, at: now - minAgo * 60000 });
+  assert.equal(nextTurn([], ME, now), null);
+  assert.equal(nextTurn([at(40), at(5, ME), null], ME, now), null); // already past, or mine
+  assert.equal(nextTurn([at(10), at(20), at(5, ME)].values(), ME, now), now + 10 * 60000);
 });

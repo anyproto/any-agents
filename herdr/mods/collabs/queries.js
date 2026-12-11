@@ -31,6 +31,12 @@ export function chatQuery(collabId, limit = 50) {
   return { objectId: collabId, dataset: "chat_messages", sort: ["-_ver.id"], limit };
 }
 
+// One collab's newest message, by when it was written (a late message
+// synced now still sorts by its time).
+export function lastMessageQuery(collabId) {
+  return { objectId: collabId, dataset: "chat_messages", sort: ["-createdAt", "-id"], limit: 1 };
+}
+
 // My sessions that worked on a collab, ended ones too, newest first (an
 // array property matches any of its values).
 export function collabSessionsQuery(session, link) {

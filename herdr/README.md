@@ -5,7 +5,10 @@ the agents working on them. It talks to the any server directly; nothing
 goes through an agent.
 
 - **Sidebar:** a Collabs section with the open collabs that ask you, yours,
-  and those nobody took, with unread counts, toasts and a Dock badge.
+  and those nobody took, with unread counts, toasts and a Dock badge. An
+  in-progress collab where someone else wrote last, 30 minutes or more ago,
+  with no reply from you or your agents, shows `↩` and how long in place of
+  its time; it keeps its place in the list.
 - **All collabs:** every collab, closed ones and those assigned to others
   included, with a filter. Open it from the section or the palette
   (**Collabs**).

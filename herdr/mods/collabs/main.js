@@ -18,7 +18,8 @@ import { Pane } from "./pane.js";
 import { Join } from "./join.js";
 import { openInbox, showCollab } from "./open.js";
 import { errorLine } from "./ui.js";
-import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, OPEN } from "./model.js";
+import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, OPEN, lastMessage, turnSince, nextTurn } from "./model.js";
+import { lastMessageQuery } from "./queries.js";
 
 const TABS_KEY = "collabs.tabs"; // tab id → collab links of its agents
 const ADDED_KEY = "collabs.added"; // "terminal|link" a pane was added for
@@ -56,6 +57,8 @@ export default class Collabs extends View {
     this.badge = undefined;
     this.tabsSent = null;
     this.entries = []; // live agents' collabs, from link()
+    this.lasts = new Map(); // collab id → { sig, creator, at }: its newest message as of the row's sig
+    this.turnAt = null; // when the armed render for the next your-turn mark runs
     try {
       this.folded = new Set(JSON.parse(localStorage.getItem(FOLDED_KEY) ?? '["open"]'));
     } catch {
@@ -106,7 +109,52 @@ export default class Collabs extends View {
       this.tell(collabs, me);
       this.link();
     }
+    if (this.part === "block") this.fetchLasts(cx);
     cx.notify();
+  }
+
+  // Who wrote last in each in-progress collab of mine, for the your-turn
+  // mark. A message changes its collab's row (modifiedAt, and the unread
+  // count for one of someone else), so a collab is asked again only after
+  // its row changed; nothing polls.
+  fetchLasts(cx) {
+    const any = this.live.any;
+    if (!any) return;
+    const want = new Map(this.view.yours.filter((c) => c.status === "in_progress").map((c) => [c.id, c]));
+    for (const id of this.lasts.keys()) if (!want.has(id)) this.lasts.delete(id);
+    for (const c of want.values()) {
+      const sig = `${c.modifiedAt}|${c.unread}`;
+      const had = this.lasts.get(c.id);
+      if (had && had.sig === sig) continue;
+      this.lasts.set(c.id, { ...had, sig });
+      cx.spawn(async (cx) => {
+        let last;
+        try {
+          last = lastMessage((await any.post(`/spaces/${c.space}/query`, lastMessageQuery(c.id)))?.records);
+        } catch {
+          // asked again on the row's next change
+          if (this.lasts.get(c.id)?.sig === sig) this.lasts.set(c.id, { ...had, sig: null });
+          return;
+        }
+        if (this.lasts.get(c.id)?.sig !== sig) return; // a newer answer is coming
+        this.lasts.set(c.id, { sig, ...last });
+        this.armTurn(cx);
+        cx.notify();
+      });
+    }
+  }
+
+  // A render when the next collab becomes my turn, so its mark shows then.
+  armTurn(cx) {
+    const at = nextTurn(this.lasts.values(), this.live.me, Date.now());
+    if (at === null || (this.turnAt !== null && this.turnAt <= at)) return;
+    this.turnAt = at;
+    cx.timer.after(Math.max(0, at - Date.now()) + 1000, (cx) => {
+      if (this.turnAt !== at) return;
+      this.turnAt = null;
+      cx.notify();
+      this.armTurn(cx);
+    });
   }
 
   // herdr re-renders on a change of panes, tabs or focus. The block links
@@ -199,6 +247,8 @@ export default class Collabs extends View {
       const agent = this.entries.find((e) => e.link === c.link);
       const here = this.entries.some((e) => e.link === c.link && e.tab === tab);
       const dot = { request: t.working, in_progress: t.accent }[c.status] ?? t.dim;
+      const last = this.lasts.get(c.id);
+      const turn = turnSince(c, last, this.live.me, now);
       return h_flex()
         .id(`collab-row-${c.id}`)
         .h(30)
@@ -225,7 +275,15 @@ export default class Collabs extends View {
         .child(
           c.unread > 0
             ? div().flex_none().px(5).h(18).rounded(5).bg(t.accent + "26").text_size(10.5).font_semibold().text_color(t.accent).flex().items_center().child(`+${c.unread}`)
-            : div().flex_none().text_size(11.5).text_color(t.dim).child(ago(c.modifiedAt, now)),
+            : turn
+              ? div()
+                  .id(`collab-turn-${c.id}`)
+                  .flex_none()
+                  .text_size(11.5)
+                  .text_color(t.blocked)
+                  .tooltip(`${this.live.name(last.creator)} wrote ${ago(turn, now)} ago; no reply from you or your agents yet`)
+                  .child(`↩ ${ago(turn, now)}`)
+              : div().flex_none().text_size(11.5).text_color(t.dim).child(ago(c.modifiedAt, now)),
         );
     };
     const lists = { asking, yours, open };
