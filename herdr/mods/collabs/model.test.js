@@ -179,6 +179,39 @@ test("agentLinks maps live agents' collabs to their tabs", async () => {
   assert.deepEqual(agentLinks([s("t1", ["L1"], "/elsewhere", 1)], panes, open), []);
 });
 
+test("agentLinks finds an agent on another machine by its session's host", async () => {
+  const { agentLinks } = await import("./model.js");
+  const s = (host, terminal, link) => ({ host, terminal, collabs: [link], cwd: "/r/x", modifiedAt: 1 });
+  const panes = [
+    { pane: "p1", terminal: "t1", tab: "A", app: "claude-code", cwd: "/r/x" },
+    { pane: "box/p9", terminal: "box/t1", tab: "box/B", app: "antigravity", cwd: "/r/x" },
+  ];
+  const open = new Set(["L1", "L2"]);
+  const machines = [{ name: "box", layout: "ready" }];
+  assert.deepEqual(agentLinks([s("here", "t1", "L1"), s("Box.lan", "t1", "L2")], panes, open, machines), [
+    { tab: "A", pane: "p1", terminal: "t1", link: "L1" },
+    { tab: "box/B", pane: "box/p9", terminal: "box/t1", link: "L2" },
+  ]);
+  // without the machine connected, its session takes no local terminal
+  assert.deepEqual(agentLinks([s("box", "t1", "L2")], panes.slice(1), open, []), []);
+});
+
+test("bareTab, sameTab and sessionTerminal: one tab or terminal, named from either machine", async () => {
+  const { sameTab, bareTab, sessionTerminal } = await import("./model.js");
+  assert.equal(bareTab("box/tb1"), "tb1");
+  assert.equal(bareTab("tb1"), "tb1");
+  assert.equal(sameTab("box/tb1", "tb1"), true);
+  assert.equal(sameTab("tb1", "tb1"), true);
+  assert.equal(sameTab("box/tb1", "tb2"), false);
+  assert.equal(sameTab(undefined, "tb1"), false);
+  assert.equal(sameTab("", ""), false);
+  const machines = [{ name: "box", layout: "ready" }, { name: null, layout: "loading" }];
+  assert.equal(sessionTerminal({ host: "box", terminal: "t3" }, machines), "box/t3");
+  assert.equal(sessionTerminal({ host: "here", terminal: "t3" }, machines), "t3");
+  assert.equal(sessionTerminal({ host: "", terminal: "t3" }, machines), "t3");
+  assert.equal(sessionTerminal({ host: "box", terminal: "" }, machines), "");
+});
+
 test("resume: candidates, commands and where each tool keeps its sessions", async () => {
   const { resumeCandidates, resumeArgv, claudeTranscript, codexDayDirs, toolName } = await import("./model.js");
   const s = (id, tool, at, extra = {}) => ({ id, tool, sessionId: `sid-${id}`, cwd: "/r/x", modifiedAt: at, ...extra });

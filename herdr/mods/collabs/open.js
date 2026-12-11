@@ -1,18 +1,18 @@
 // Opening the mod's dialogs and panes, from any part of it.
 
 import { openOverlay, run, panes, focused, shared, setShared } from "herdr";
-import { markClosed } from "./model.js";
+import { markClosed, bareTab } from "./model.js";
 
 export const SHOW_KEY = "collabs.show"; // { tab, link, n }: a tab's collab pane shows link
-const CLOSED_KEY = "collabs.closed"; // tab id → collabs closed in its collab pane
+const CLOSED_KEY = "collabs.closed"; // bare tab id → collabs closed in its collab pane
 
 // The collabs closed in a tab's collab pane: its agents don't bring them back.
-export const closedIn = (tab) => (tab ? (shared(CLOSED_KEY) ?? {})[tab] ?? [] : []);
+export const closedIn = (tab) => (tab ? (shared(CLOSED_KEY) ?? {})[bareTab(tab)] ?? [] : []);
 
 // Marks link closed (or open again) in a tab's collab pane.
 export function setClosed(tab, link, closed) {
   if (!tab || closedIn(tab).includes(link) === closed) return;
-  setShared(CLOSED_KEY, markClosed(shared(CLOSED_KEY), tab, link, closed));
+  setShared(CLOSED_KEY, markClosed(shared(CLOSED_KEY), bareTab(tab), link, closed));
 }
 
 const sleep = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));

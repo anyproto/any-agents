@@ -11,7 +11,7 @@ import { div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, globalLink, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, closeTab, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
+import { decodeCollab, decodeSession, globalLink, sameTab, sessionTerminal, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, closeTab, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
 import { openJoin, startAgent, SHOW_KEY, closedIn, setClosed } from "./open.js";
 import { findResumable } from "./resume.js";
@@ -143,7 +143,7 @@ export class Pane {
   takeShow(cx) {
     const show = shared(SHOW_KEY);
     if (!show || show.n === this.lastShow) return;
-    if (show.tab !== this.tabId() || !parseLink(show.link)) return;
+    if (!sameTab(show.tab, this.tabId()) || !parseLink(show.link)) return;
     this.lastShow = show.n;
     if (!this.links.includes(show.link)) this.links.push(show.link);
     const at = this.links.indexOf(show.link);
@@ -177,8 +177,9 @@ export class Pane {
   syncLinks() {
     const tab = this.tabId();
     const closed = closedIn(tab);
-    for (const l of (shared(TABS_KEY) ?? {})[tab] ?? []) {
-      if (parseLink(l) && !this.links.includes(l) && !closed.includes(l)) this.links.push(l);
+    for (const [t, links] of Object.entries(shared(TABS_KEY) ?? {})) {
+      if (!sameTab(t, tab)) continue;
+      for (const l of links) if (parseLink(l) && !this.links.includes(l) && !closed.includes(l)) this.links.push(l);
     }
   }
 
@@ -207,7 +208,7 @@ export class Pane {
     if (this.paneId && panes().some((p) => p.pane === this.paneId)) return this.paneId;
     const tab = props()?.tab;
     if (tab) {
-      const own = panes().filter((p) => p.mod === "collabs" && p.tab === tab);
+      const own = panes().filter((p) => p.mod === "collabs" && sameTab(p.tab, tab));
       if (own.length === 1) return (this.paneId = own[0].pane);
     }
     const f = panes().find((p) => p.pane === focused()?.pane);
@@ -334,7 +335,8 @@ export class Pane {
   // The session may still run in its terminal though its page says it ended
   // (the page can fall out of step): then there is nothing to resume.
   running(s) {
-    return Boolean(s.terminal) && panes().some((p) => p.terminal === s.terminal && (p.app || p.status || p.program?.agent));
+    const t = sessionTerminal(s, machines());
+    return Boolean(t) && panes().some((p) => p.terminal === t && (p.app || p.status || p.program?.agent));
   }
 
   // True while an agent of mine works on the collab in herdr, or a resumed

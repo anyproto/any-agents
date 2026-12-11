@@ -446,15 +446,34 @@ export function scratchName(c) {
 // "~/…" for paths under home.
 export const tilde = (path, home) => (home && path?.startsWith(home + "/") ? "~" + path.slice(home.length) : path ?? "");
 
+// A tab id without its machine. herdr names another machine's tab
+// "<machine>/<id>", while a pane's props keep the id the way the screen
+// that made the pane saw it, so one tab arrives in both forms.
+export const bareTab = (id) => id.slice(id.lastIndexOf("/") + 1);
+
+// Whether two tab ids name the same tab, machine-qualified or not.
+export const sameTab = (a, b) => typeof a === "string" && typeof b === "string" && a !== "" && bareTab(a) === bareTab(b);
+
+// A session's terminal the way herdr's panes name it here: a session whose
+// host is a connected machine (machines: herdr's machines()) ran there,
+// "<machine>/t3"; any other ran on this computer, "t3".
+export function sessionTerminal(s, machines) {
+  if (!s.terminal) return "";
+  const host = (s.host ?? "").split(".")[0].toLowerCase();
+  const m = host ? machines.find((x) => x.name?.toLowerCase() === host) : null;
+  return m ? `${m.name}/${s.terminal}` : s.terminal;
+}
+
 // Which collab panes the open collabs of live agents call for.
 // sessions: decoded active sessions; panes: herdr's panes(); open: Set of
-// open collab links. One session per terminal (the newest: an id can be
-// reused); the terminal must be live here, still run an agent, and sit in
-// the session's folder. Returns [{ tab, pane, terminal, link }].
-export function agentLinks(sessions, panes, open) {
+// open collab links; machines: herdr's machines(). One session per terminal
+// (the newest: an id can be reused); the terminal must be live, still run an
+// agent, and sit in the session's folder. Returns [{ tab, pane, terminal, link }].
+export function agentLinks(sessions, panes, open, machines = []) {
   const byTerm = new Map();
   for (const s of [...sessions].sort((a, b) => b.modifiedAt - a.modifiedAt)) {
-    if (s.terminal && s.collabs.length && !byTerm.has(s.terminal)) byTerm.set(s.terminal, s);
+    const t = sessionTerminal(s, machines);
+    if (t && s.collabs.length && !byTerm.has(t)) byTerm.set(t, s);
   }
   const inside = (a, b) => a === b || a.startsWith(b + "/");
   const out = [];

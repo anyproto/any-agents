@@ -12,7 +12,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, run, panes, focused, shared, setShared } from "herdr";
+import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, run, panes, focused, shared, setShared, machines } from "herdr";
 import { Live } from "./live.js";
 import { Pane } from "./pane.js";
 import { Join } from "./join.js";
@@ -77,7 +77,7 @@ export default class Collabs extends View {
     if (!this.live.ready) return;
     const open = new Set(this.live.collabs().filter((c) => OPEN.includes(c.status)).map((c) => c.link));
     const ps = panes();
-    const entries = (this.entries = agentLinks(this.live.sessions(), ps, open));
+    const entries = (this.entries = agentLinks(this.live.sessions(), ps, open, machines()));
     const tabs = {};
     for (const e of entries) if (!(tabs[e.tab] ??= []).includes(e.link)) tabs[e.tab].push(e.link);
     const json = JSON.stringify(tabs);
