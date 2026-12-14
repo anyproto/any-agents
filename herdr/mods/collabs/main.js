@@ -28,6 +28,7 @@ const FOLDED_KEY = "collabs.folded"; // localStorage: the sidebar groups folded
 const GROUPS = [
   { id: "asking", label: "Asks you", color: "blocked" },
   { id: "yours", label: "Yours", color: "accent" },
+  { id: "unreadClosed", label: "Closed", color: "dim" }, // closed, mine, still unread
   { id: "open", label: "Nobody took", color: "muted" },
 ];
 
@@ -48,7 +49,7 @@ export default class Collabs extends View {
       return;
     }
     this.live = new Live();
-    this.view = { asking: [], yours: [], open: [], others: [], closed: [], unread: 0 };
+    this.view = { asking: [], yours: [], open: [], others: [], closed: [], unreadClosed: [], unread: 0 };
     if (this.part === "inbox") {
       this.filter = InputState.new({ placeholder: "Filter: words of a title, a person or a space" });
       this.filter.on("change", (_e, cx) => cx.notify());
@@ -203,10 +204,11 @@ export default class Collabs extends View {
   }
 
   // The sidebar section, grouped like the Agents list: who asks me, what I
-  // take part in, and (folded) what nobody took. Only open collabs.
+  // take part in, mine that closed with messages I haven't read, and
+  // (folded) what nobody took.
   renderBlock() {
     const t = theme();
-    const { asking, yours, open } = this.view;
+    const { asking, yours, unreadClosed, open } = this.view;
     const count = asking.length + yours.length;
     const now = Date.now();
     const tab = focused()?.tab;
@@ -246,7 +248,7 @@ export default class Collabs extends View {
     const row = (c) => {
       const agent = this.entries.find((e) => e.link === c.link);
       const here = this.entries.some((e) => e.link === c.link && e.tab === tab);
-      const dot = { request: t.working, in_progress: t.accent }[c.status] ?? t.dim;
+      const dot = t[STATUS_COLOR[c.status]] ?? t.dim;
       const last = this.lasts.get(c.id);
       const turn = turnSince(c, last, this.live.me, now);
       return h_flex()
@@ -286,7 +288,7 @@ export default class Collabs extends View {
               : div().flex_none().text_size(11.5).text_color(t.dim).child(ago(c.modifiedAt, now)),
         );
     };
-    const lists = { asking, yours, open };
+    const lists = { asking, yours, unreadClosed, open };
     const groups = GROUPS.flatMap((g) => {
       const items = lists[g.id];
       if (!items.length) return [];

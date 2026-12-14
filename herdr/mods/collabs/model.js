@@ -103,8 +103,11 @@ const newestFirst = (a, b) => b.modifiedAt - a.modifiedAt || (a.id < b.id ? 1 : 
 // - open: open collabs with no assignee at all, not mine. (any-agents'
 //   session-start digest also counts requests that name someone else.)
 // - others: open collabs of other people, assigned to someone;
-// - closed: done or canceled ones.
-// The sidebar shows the first three; the All collabs dialog, all five.
+// - closed: done or canceled ones;
+// - unreadClosed: those of closed I requested or am assigned to, while their
+//   chat has unread messages (reading it there takes one off).
+// The sidebar shows asking, yours, unreadClosed and open; the All collabs
+// dialog, the first five.
 export function inbox(collabs, me) {
   const v = { asking: [], yours: [], open: [], others: [], closed: [] };
   for (const c of collabs) {
@@ -116,7 +119,8 @@ export function inbox(collabs, me) {
     else v.others.push(c);
   }
   for (const list of Object.values(v)) list.sort(newestFirst);
-  return { ...v, unread: v.yours.filter((c) => c.unread > 0).length };
+  const unreadClosed = v.closed.filter((c) => c.unread > 0 && (c.requester === me || c.assignees.includes(me)));
+  return { ...v, unreadClosed, unread: v.yours.filter((c) => c.unread > 0).length };
 }
 
 // The All collabs filter: every word of `query` appears, case ignored, in

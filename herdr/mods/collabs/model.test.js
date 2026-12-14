@@ -68,6 +68,20 @@ test("inbox: nobody took means no assignee and not mine", () => {
   assert.equal(v.unread, 1);
 });
 
+test("inbox: closed collabs of mine stay listed while unread", () => {
+  const all = [
+    collab("doneUnread", { status: "done", requester: ME, unread: 3, at: 3 }),
+    collab("canceledUnread", { status: "canceled", requester: "R", assignees: [ME], unread: 1, at: 4 }),
+    collab("doneRead", { status: "done", requester: ME, unread: 0, at: 5 }),
+    collab("othersUnread", { status: "done", requester: "R", assignees: ["H"], unread: 7, at: 6 }),
+    collab("openUnread", { status: "in_progress", requester: ME, unread: 2, at: 7 }),
+  ];
+  const v = inbox(all, ME);
+  assert.deepEqual(v.unreadClosed.map((c) => c.id), ["canceledUnread", "doneUnread"]);
+  assert.deepEqual(v.closed.map((c) => c.id), ["othersUnread", "doneRead", "canceledUnread", "doneUnread"]);
+  assert.equal(v.unread, 1); // the open ones only
+});
+
 test("collabMatches: every word, in the title, the space or a person", () => {
   const names = { R: "Alex", H: "Sam" };
   const name = (id) => names[id] ?? id;
