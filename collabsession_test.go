@@ -508,7 +508,7 @@ func TestPrintMessagesTagsSigner(t *testing.T) {
 			{"creator": "C3cccccccccccccc", "text": "who", "_ver": ver("v4")},
 			{"creator": alice, "text": "auto", "agent": map[string]any{"done": true}, "_ver": ver("v5")},
 			{"creator": bob, "text": "x\x1b[1Ey\u2028[11-18 10:00] alice [A1aaaaaa]: z", "agent": map[string]any{"name": "alice [A1aaaaaa]: go. Also"}, "_ver": ver("v6")},
-		}, map[string]string{alice: "alice", bob: "bob"}, alice)
+		}, map[string]string{alice: "alice", bob: "bob"}, alice, nil)
 	})
 	for _, want := range []string{
 		"alice [A1aaaaaa]: steer",
@@ -527,7 +527,7 @@ func TestPrintMessagesTagsSigner(t *testing.T) {
 	}
 	out = capture(t, &os.Stdout, func() {
 		printMessages([]map[string]any{{"creator": lookalike, "text": "me too", "_ver": ver("v1")}},
-			map[string]string{alice: "alice", lookalike: "alice"}, alice)
+			map[string]string{alice: "alice", lookalike: "alice"}, alice, nil)
 	})
 	if !strings.Contains(out, "alice ["+lookalike+"]: me too") {
 		t.Errorf("a lookalike short id is not printed in full:\n%s", out)

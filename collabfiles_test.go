@@ -1,0 +1,242 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestAttachmentInputs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.log")
+	if err := os.WriteFile(path, []byte("output"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var files attachments
+	fs := flag.NewFlagSet("say", flag.ContinueOnError)
+	files.register(fs)
+	t.Cleanup(func() { files.close() })
+	if err := fs.Set("attach", dir); err == nil {
+		t.Fatal("accepted directory")
+	}
+	if err := os.Symlink(path, dir+"/alias"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Set("attach", dir+"/alias"); err == nil {
+		t.Fatal("accepted symlink")
+	}
+	for range 32 {
+		if err := fs.Set("attach", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fs.Set("attach", path); err == nil {
+		t.Fatal("accepted 33 attachments")
+	}
+	if files.checkBody(dir+"/alias") == nil || files.checkBody("Review the test output") != nil {
+		t.Fatal("failed to distinguish attached file from a summary")
+	}
+}
+
+func TestCollabFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test output.log")
+	data := "file-only marker\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var message map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/spaces/s/objects/c/files":
+			b, err := io.ReadAll(r.Body)
+			if err != nil || string(b) != data || r.URL.Query().Get("name") != "test output.log" {
+				t.Errorf("upload %s, %q, %v", r.URL, b, err)
+			}
+			fmt.Fprint(w, `{"fileId":"f1","objectId":"c"}`)
+		case "/v1/spaces/s/objects/c/chat/messages":
+			if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+				t.Error(err)
+			}
+			fmt.Fprint(w, `{"recordIds":["msg"]}`)
+		case "/v1/spaces/s/files":
+			if r.URL.Query().Get("objectId") != "c" {
+				t.Errorf("unscoped listing: %v", r.URL)
+			}
+			fmt.Fprint(w, `{"files":[{"fileId":"f1","objectId":"c","name":"test\n[spoof].log","size":17},{"fileId":"f2","objectId":"other"}]}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	}))
+	defer srv.Close()
+	sp := &Space{Id: "s"}
+	c := &Client{base: srv.URL, hc: srv.Client()}
+	var files attachments
+	fs := flag.NewFlagSet("say", flag.ContinueOnError)
+	files.register(fs)
+	if err := fs.Set("attach", path); err != nil {
+		t.Fatal(err)
+	}
+	defer files.close()
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("another run"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := files.upload(c, sp, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ChatSend("s", "c", "summary", nil, cards...); err != nil {
+		t.Fatal(err)
+	}
+	links := fileCards(message)
+	if message["text"] != "summary" || len(links) != 1 || links[0] != "any://f/s/f1" {
+		t.Fatal(message)
+	}
+	msgs := []map[string]any{message}
+	labels := fileLabels(c, sp, "c", msgs)
+	if len(labels) != 1 {
+		t.Fatal(labels)
+	}
+	out := capture(t, &os.Stdout, func() { printMessages(msgs, nil, "me", labels) })
+	if !strings.Contains(out, "summary\n↳ file: \"test [spoof].log\" (17 B) f1") || strings.Contains(out, "file-only marker") {
+		t.Fatal(out)
+	}
+}
+
+func TestCollabFilesDelayedSync(t *testing.T) {
+	var calls int
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/v1/spaces/s/files" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		fmt.Fprint(w, `{"files":[]}`)
+	})
+	sp := &Space{Id: "s"}
+	message := func(link string) []map[string]any {
+		return []map[string]any{{"attachments": map[string]any{"a": map[string]any{"link": link, "type": "file"}}}}
+	}
+	foreign := message("any://f/other/f1")
+	if len(fileLabels(c, sp, "c", foreign, message("any://f/s/bad\n[spoof]"))) != 0 || calls != 0 {
+		t.Fatal("looked up a foreign or malformed file")
+	}
+	labels := fileLabels(c, sp, "c", message("any://f/s/f1"), message("any://f/s/f2"))
+	if calls != 1 || !strings.HasSuffix(labels["any://f/s/f1"], " f1") || !strings.HasSuffix(labels["any://f/s/f2"], " f2") {
+		t.Fatalf("lost pending file ID or repeated the lookup: %v, %d calls", labels, calls)
+	}
+}
+
+func TestCollabFileDownload(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/spaces/s/files/pending/content" {
+			w.WriteHeader(409)
+			fmt.Fprint(w, `{"error":{"code":"file.not_available"}}`)
+			return
+		}
+		fmt.Fprint(w, "xyz")
+	}))
+	defer srv.Close()
+	c := &Client{base: srv.URL, hc: srv.Client()}
+	path := filepath.Join(t.TempDir(), "out")
+	for _, f := range []FileInfo{{FileId: "pending", Size: 3}, {FileId: "short", Size: 4}} {
+		if err := saveCollabFile(c, "s", f, path); err == nil {
+			t.Fatal("accepted an unavailable or incomplete file")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("left a partial file")
+		}
+	}
+	f := FileInfo{FileId: "ok", Size: 3}
+	if err := saveCollabFile(c, "s", f, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCollabFile(c, "s", f, path); !os.IsExist(err) {
+		t.Fatalf("overwrite: %v", err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "xyz" {
+		t.Fatal(string(b), err)
+	}
+}
+
+func TestCollabPendingAttachment(t *testing.T) {
+	card := func(id string) map[string]any {
+		return attachmentMap([]map[string]any{{"type": "file", "link": fileLink("s", id)}})
+	}
+	own := ownPosts{pending: map[string][]int64{postKey("status", card("a")): {100}}}
+	m := map[string]any{"creator": "me", "agent": map[string]any{}, "text": "status", "createdAt": float64(100), "attachments": card("a")}
+	if !own.wrote(m, "me") {
+		t.Fatal("missed pending post")
+	}
+	m["attachments"] = card("b")
+	if own.wrote(m, "me") {
+		t.Fatal("hid a different session's attachment")
+	}
+}
+
+// A failed upload must not cast a vote. On success a helper who joined
+// while the files were uploading gets a vote too.
+func TestCollabAttachmentVote(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upload-failure-%t", fail), func(t *testing.T) {
+			st := privateState()
+			sp := st.space("team")
+			sp.bundle("collab").Props["requester"] = "by"
+			sp.bundle("collab").Props["agreed"] = "votes"
+			var uploaded, posted bool
+			var vote string
+			c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/spaces/team/objects/c":
+					helper := ""
+					if uploaded {
+						helper = `,"c-assignees":["any://u/late"]`
+					}
+					fmt.Fprintf(w, `{"record":{"any":{"type":"tcollab"},"tcollab":{"by":["any://u/me"],"c-status":["in_progress"]%s}}}`, helper)
+				case "/v1/spaces/team/objects/c/files":
+					if fail && uploaded {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					uploaded = true
+					fmt.Fprint(w, `{"fileId":"f"}`)
+				case "/v1/spaces/team/objects/c/chat/messages":
+					posted = true
+					fmt.Fprint(w, `{"recordIds":["m"]}`)
+				case "/v1/spaces/team/properties/c/set/tcollab":
+					b, _ := io.ReadAll(r.Body)
+					vote = string(b)
+				default:
+					fmt.Fprint(w, `{}`)
+				}
+			})
+			inSession(t, "owner")
+			markSeen("c", "owner", seenSet{})
+			f, err := os.CreateTemp(t.TempDir(), "results")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if _, err := f.WriteString("pass"); err != nil {
+				t.Fatal(err)
+			}
+			err = collabClose(c, st, sp, "c", "done", "passed", "", attachments{f, f})
+			if fail {
+				if err == nil || !uploaded || posted || vote != "" {
+					t.Fatalf("partial upload: %v, posted=%v vote=%s", err, posted, vote)
+				}
+			} else if err != nil || !posted || !strings.Contains(vote, `"votes":["any://u/me"]`) || strings.Contains(vote, "c-status") {
+				t.Fatalf("needed a vote without closing: %v, posted=%v vote=%s", err, posted, vote)
+			}
+		})
+	}
+}

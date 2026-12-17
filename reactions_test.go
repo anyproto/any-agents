@@ -159,7 +159,7 @@ func TestPrintMessagesReactions(t *testing.T) {
 		}),
 		msg("m2", "v2", bob, "plain", nil),
 	}
-	out := capture(t, &os.Stdout, func() { printMessages(msgs, map[string]string{bob: "Bob"}, me) })
+	out := capture(t, &os.Stdout, func() { printMessages(msgs, map[string]string{bob: "Bob"}, me, nil) })
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) != 4 {
 		t.Fatalf("want 4 lines, got:\n%s", out)

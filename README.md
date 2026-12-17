@@ -238,6 +238,35 @@ an animal its member shows nowhere in that collab's chat, so reacting
 by hand with an animal emoji (🦊 🐙 🦉 …) in a collab may confuse
 a receipt.
 
+### Collab files
+
+Put the finding, the affected test or component, and the next step
+in the message. Combine results from the same run in one update.
+
+```sh
+any-agents collab open request.md --space team --attach repro.go
+any-agents collab say "$link" "TestReconnectEdit fails on all ten workers. Please review the version check in sync.go." \
+  --attach fix.patch --attach failures.log
+any-agents collab files "$link"
+any-agents collab get "$link" "$file_id" -o ./review.patch
+any-agents collab done "$link" --met "All ten workers passed after the fix." --attach results.xml
+```
+
+A positional file still becomes searchable post text. Using the same file
+as both the body and an attachment is rejected. Each `--attach` uploads one
+regular file to the collab, up to 32 per post. Review the files for secrets
+first. Every space member can read them. On `open` the first chat message
+holds the files, so the request body appears only once.
+
+`show` and `wait` display names, byte counts and file IDs when available.
+If the message arrives before its file, use the ID to find it after sync.
+Older versions may show only the text. Look for file cards in the Any app.
+`files` lists all uploads on the object, including earlier ones outside
+the chat window. Only `get` downloads content. It needs a new path on a
+filesystem that supports hard links and never runs the file.
+Uploads and posting are separate writes. If a post fails, check `show`
+and `files` before retrying. Earlier uploads can still be visible to others.
+
 ## Commands
 
 ```
@@ -254,8 +283,9 @@ any-agents task update <id> [--title T] [--priority low|normal|high] [--assignee
 any-agents plan add [<taskId>] <file|-> [--status draft|approved] [--replace] | list [--all] | show <id> | approve <id> | done <id>
 any-agents session note <text|file|-> | show | update [--summary S] [--title T] [--linear KEYS] | list [--project P] [--space S] | transcript [-o FILE]
 any-agents session share --space S [--transcript]
-any-agents collab open <file|-> --space S [--title T] [--to M,…] [--project P] [--linear L] [--pr URL] [--done-when "…"] [--announce]
-any-agents collab list [--space S] [--mine] [--status X] | show <id> [-n N] | join <id> | say <id> <text|file|-> | wait <id> [--timeout D] | done <id> --met "…" | cancel <id> [--met "…"] | reopen <id> [--met "…"]
+any-agents collab open <file|-> --space S [--title T] [--to M,…] [--project P] [--linear L] [--pr URL] [--done-when "…"] [--announce] [--attach PATH]…
+any-agents collab list [--space S] [--mine] [--status X] | show <id> [-n N] | join <id> | say <id> <text|file|-> [--attach PATH]… | wait <id> [--timeout D] | done <id> --met "…" [--attach PATH]… | cancel <id> [--met "…"] | reopen <id> [--met "…"]
+any-agents collab files <id> | get <id> <file-id> -o PATH
 any-agents memory share <slug|file.md>... --space S [--move] [--scope P] | list [--space S] [--scope P] | unshare <slug> --space S
 any-agents release add [notes.md|-] --version V [--project P] [--url U] [--released DATE] [--breaking] [--api-changes] [--includes P@V,…] [--gh owner/repo@tag] [--announce] [--space S]
 any-agents release list [--project P] [--space S] | show <id>
@@ -360,6 +390,8 @@ because a deleted record id can never be reused.
 | content | indexed as | found by |
 |---|---|---|
 | bodies of docs, tasks, plans, sessions, collabs, projects, machines, Linear issues, the status page | block windows (`editor_blocks`), FTS + vector | search, recall (status page excluded from recall) |
+| chat message text | `chat_messages`, FTS + vector | search |
+| attached file names and bytes | file metadata and payloads, outside the search index | `collab files`, `collab get` |
 | object names and descriptions | `prop` name / description | search |
 | memories (title + body), text config records, feedback notes | records, FTS + vector | search, recall |
 | session summary, Linear key and title | indexed properties | search |
