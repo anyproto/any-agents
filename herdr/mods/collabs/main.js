@@ -10,9 +10,9 @@
 // Live data comes straight from the any server (live.js); the rules are in
 // model.js.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, run, panes, focused, shared, setShared, machines } from "herdr";
+import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, run, panes, agents, focused, shared, setShared, machines } from "herdr";
 import { Live } from "./live.js";
 import { Pane } from "./pane.js";
 import { Join } from "./join.js";
@@ -44,6 +44,18 @@ function agentAt(link) {
   const pane = panes().find((p) => sameTab(p.tab, tab) && p.terminal)?.pane ?? null;
   return { tab, pane };
 }
+
+// A program's icon as herdr's Agents list draws it: a one-color glyph
+// (tint) in the text color, else the picture.
+function programIcon(program, size, t) {
+  if (!program?.icon) return null;
+  return program.tint ? svg(program.icon).size(size).flex_none().text_color(t.foreground) : image(program.icon).size(size).flex_none();
+}
+
+// The most a collab's row shows of the agents of mine on it, and how
+// strongly: quieter than the title, as the word "agent" was.
+const ROW_AGENTS = 3;
+const AGENT_OPACITY = 0.55;
 
 function openUrl(url) {
   if (!url) return;
@@ -214,6 +226,32 @@ export default class Collabs extends View {
     return this.part === "block" ? this.renderBlock(cx) : this.renderInbox(cx);
   }
 
+  // The agents of mine on a collab, as their icons (as in the Agents list),
+  // with where they run on hover; "agent" for one herdr has no icon for.
+  agentMarks(t, c) {
+    const ps = panes();
+    const ag = agents();
+    const seen = new Set();
+    const mine = this.entries.filter((e) => e.link === c.link && !seen.has(e.pane) && seen.add(e.pane));
+    const tip = mine
+      .map((e) => {
+        const a = ag.find((x) => x.pane === e.pane);
+        const name = ps.find((p) => p.pane === e.pane)?.program?.name ?? "Agent";
+        return [name, a ? [a.space_name, a.tab_name].filter(Boolean).join(" / ") : ""].filter(Boolean).join(" · ");
+      })
+      .join("\n");
+    const icons = mine.slice(0, ROW_AGENTS).map((e) => programIcon(ps.find((p) => p.pane === e.pane)?.program, 14, t));
+    return h_flex()
+      .id(`collab-agents-${c.id}`)
+      .flex_none()
+      .gap(3)
+      .items_center()
+      .opacity(AGENT_OPACITY)
+      .tooltip(tip)
+      .when(icons.every(Boolean), (el) => el.children(icons))
+      .when(!icons.every(Boolean), (el) => el.child(div().text_size(11).text_color(t.dim).child("agent")));
+  }
+
   // The sidebar section, grouped like the Agents list: who asks me, what I
   // take part in, mine that closed with messages I haven't read, and
   // (folded) what nobody took.
@@ -285,7 +323,7 @@ export default class Collabs extends View {
         })
         .child(div().size(7).flex_none().rounded(4).bg(dot))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.name))
-        .when(Boolean(agent), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("agent")))
+        .when(Boolean(agent), (el) => el.child(this.agentMarks(t, c)))
         .child(
           c.unread > 0
             ? div().flex_none().px(5).h(18).rounded(5).bg(t.accent + "26").text_size(10.5).font_semibold().text_color(t.accent).flex().items_center().child(`+${c.unread}`)
