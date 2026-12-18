@@ -16,9 +16,9 @@ import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, r
 import { Live } from "./live.js";
 import { Pane } from "./pane.js";
 import { Join } from "./join.js";
-import { openInbox, showCollab } from "./open.js";
+import { openInbox, openCollab, showCollab } from "./open.js";
 import { errorLine } from "./ui.js";
-import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, OPEN, lastMessage, turnSince, nextTurn } from "./model.js";
+import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, sameTab, OPEN, lastMessage, turnSince, nextTurn } from "./model.js";
 import { lastMessageQuery } from "./queries.js";
 
 const TABS_KEY = "collabs.tabs"; // tab id → collab links of its agents
@@ -34,6 +34,17 @@ const GROUPS = [
 
 const STATUS_COLOR = { request: "working", in_progress: "accent", done: "done", canceled: "idle" };
 
+// The tab of an agent of mine that works on `link`, from what the block
+// publishes (tab id → its agents' collabs), with a terminal pane in it to
+// focus: { tab, pane }, or null.
+function agentAt(link) {
+  const tabs = shared(TABS_KEY) ?? {};
+  const tab = Object.keys(tabs).find((t) => (tabs[t] ?? []).includes(link));
+  if (!tab) return null;
+  const pane = panes().find((p) => sameTab(p.tab, tab) && p.terminal)?.pane ?? null;
+  return { tab, pane };
+}
+
 function openUrl(url) {
   if (!url) return;
   exec(window()?.platform === "macos" ? "open" : "xdg-open", [url]).catch(() => {});
@@ -42,10 +53,10 @@ function openUrl(url) {
 
 export default class Collabs extends View {
   init(_props, cx) {
-    this.part = ["block", "pane", "join"].includes(props()?.part) ? props().part : "inbox";
-    if (this.part === "pane" || this.part === "join") {
-      this.pane = this.part === "pane" ? new Pane() : new Join();
-      this.pane.init(cx);
+    this.part = ["block", "pane", "dialog", "join"].includes(props()?.part) ? props().part : "inbox";
+    if (this.part === "pane" || this.part === "dialog" || this.part === "join") {
+      this.pane = this.part === "join" ? new Join() : new Pane();
+      this.pane.init(cx, this.part === "dialog");
       return;
     }
     this.live = new Live();
@@ -265,11 +276,12 @@ export default class Collabs extends View {
         .tooltip(c.name)
         .on_click(() => {
           // An agent of mine works on it: go to it, with the collab beside it
-          // (back again if its pane was closed). Else open the collab here.
+          // (back again if its pane was closed). Else it opens in a dialog,
+          // and Put in pane there moves it into this tab's pane.
           if (agent) {
             showCollab(c.link, { tab: agent.tab, pane: agent.pane });
             run("pane.focus", { pane: agent.pane });
-          } else showCollab(c.link);
+          } else openCollab(c.link);
         })
         .child(div().size(7).flex_none().rounded(4).bg(dot))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.name))
@@ -352,8 +364,13 @@ export default class Collabs extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click(() => {
-          showCollab(c.link);
+          // As in the sidebar: to the tab of an agent of mine that works on
+          // it, else a dialog over this one (Esc comes back here).
           const o = props()?.overlay;
+          const at = agentAt(c.link);
+          if (!at) return openCollab(c.link, o ?? null);
+          showCollab(c.link, at);
+          if (at.pane) run("pane.focus", { pane: at.pane });
           if (o) closeOverlay(o);
         })
         .child(

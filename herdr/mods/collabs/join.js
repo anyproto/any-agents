@@ -379,6 +379,7 @@ export class Join {
           name: shortTitle(c.name),
           link: c.link,
         });
+        for (const id of props()?.closeAfter ?? []) closeOverlay(id);
         const o = props()?.overlay;
         if (o) closeOverlay(o);
       } catch (e) {

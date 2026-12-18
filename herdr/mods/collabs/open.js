@@ -17,8 +17,18 @@ export function setClosed(tab, link, closed) {
 
 const sleep = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
 
-export function openJoin(link) {
-  openOverlay({ mod: "collabs", props: { part: "join", link }, kind: "dialog", width: 760, height: 460 });
+// closeAfter: overlays to close once the agent started (the collab's
+// dialog, and the list it came from), its pane being beside the agent then.
+export function openJoin(link, closeAfter = []) {
+  openOverlay({ mod: "collabs", props: { part: "join", link, closeAfter }, kind: "dialog", width: 760, height: 460 });
+}
+
+// Opens a collab in a dialog over the window: one no agent of mine works
+// on, so it doesn't pile up in a tab's collab pane. Put in pane moves it to
+// the tab under the dialog (`tab`); `under`: the overlay it was opened from
+// (All collabs), closed with it then.
+export function openCollab(link, under = null) {
+  openOverlay({ mod: "collabs", props: { part: "dialog", collabs: [link], tab: focused()?.tab ?? null, under }, kind: "dialog", width: 760, height: 0.85 });
 }
 
 export function openInbox() {

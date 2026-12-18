@@ -20,6 +20,11 @@ goes through an agent.
   With several collabs in the pane, a row of names on top switches between
   them; its × (or a middle click) takes one off the row for that tab, until
   you open it there again.
+- **In a dialog:** a collab no agent of yours works on, clicked in the
+  sidebar or in All collabs (or linked from a chat), opens in a dialog over
+  the window, with the same request, chat and buttons. Its **Put in pane**
+  button (next to ×) moves it into the collab pane of the tab under the
+  dialog; Esc closes it.
 - **Long chats:** long messages and long code blocks fold behind **Show
   more**, the header of the message you are reading stays pinned at the top
   (⌃ ⌄ move between messages), and each account has its own color, yours

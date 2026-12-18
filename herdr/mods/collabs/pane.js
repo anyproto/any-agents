@@ -9,11 +9,11 @@
 
 import { div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
-import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home } from "herdr";
+import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home, closeOverlay } from "herdr";
 import { Live } from "./live.js";
 import { decodeCollab, decodeSession, globalLink, sameTab, sessionTerminal, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, closeTab, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
-import { openJoin, startAgent, SHOW_KEY, closedIn, setClosed } from "./open.js";
+import { openJoin, openCollab, startAgent, showCollab, SHOW_KEY, closedIn, setClosed } from "./open.js";
 import { findResumable } from "./resume.js";
 import { errorLine } from "./ui.js";
 
@@ -77,10 +77,13 @@ function openUrl(url) {
 }
 
 export class Pane {
-  init(cx) {
+  // dialog: a collab shown in a dialog (openCollab), not in a tab's pane: no
+  // picker, nothing taken from the tab, the pane's title left alone.
+  init(cx, dialog = false) {
+    this.dialog = dialog;
     // The collabs it opened with, but those closed here since (see the end).
     const opened = (props()?.collabs ?? []).filter((l) => parseLink(l));
-    const closed = closedIn(props()?.tab);
+    const closed = dialog ? [] : closedIn(props()?.tab);
     this.links = opened.filter((l) => !closed.includes(l));
     this.at = 0;
     this.hoverPick = -1; // the picker entry under the pointer
@@ -130,10 +133,10 @@ export class Pane {
     this.drag = null;
     // With the collabs of this tab's agents; when everything was closed
     // here, the ones it opened with (a pane always shows one).
-    if (!checking()) this.syncLinks();
+    if (!checking() && !dialog) this.syncLinks();
     if (!this.links.length) this.links = opened;
     if (checking() || !this.links.length) return;
-    this.findPane();
+    if (!dialog) this.findPane();
     this.live.start(cx, (cx) => cx.notify(), { collabs: false, sessions: false, connected: (cx) => this.open(cx) });
   }
 
@@ -221,6 +224,7 @@ export class Pane {
   // The pane header: the state at a glance, e.g.
   // "Collab · by alex · in progress · 2 new · waiting for you".
   updateHeader() {
+    if (this.dialog) return;
     const c = this.collab;
     if (!c || !this.findPane() || !this.reachable()) return;
     const name = (id) => (id === this.live.me ? "you" : this.live.name(id));
@@ -362,12 +366,30 @@ export class Pane {
     cx.spawn(async (cx) => {
       try {
         await startAgent(cx, { space: spaceFor(spaces(), s.cwd, home()), folder: s.cwd, argv: r.argv, name: shortTitle(c.name), link: c.link });
+        if (this.dialog) this.closeDialog();
       } catch (e) {
         this.note = `Could not resume: ${e?.message ?? e}`;
         setShared(RESUMING_KEY, null);
         cx.notify();
       }
     });
+  }
+
+  // Put in pane: the dialog's collab goes to the collab pane of the tab
+  // under the dialog (added to its picker, or a new pane), and the dialog
+  // closes.
+  putInPane() {
+    const link = this.links[this.at];
+    if (!link) return;
+    showCollab(link, props()?.tab ? { tab: props().tab } : null);
+    this.closeDialog();
+  }
+
+  // Closes the dialog, and the overlay it was opened from.
+  closeDialog() {
+    const p = props();
+    if (p?.under) closeOverlay(p.under);
+    if (p?.overlay) closeOverlay(p.overlay);
   }
 
   // The request body, fetched again when the collab changes.
@@ -595,12 +617,16 @@ export class Pane {
     }
     const target = parseLink(url);
     if (target && this.live.space(target.space)) {
-      setClosed(this.tabId(), url, false);
       const i = this.links.indexOf(url);
       if (i >= 0) this.at = i;
-      else {
-        this.links.push(url);
-        this.at = this.links.length - 1;
+      else if (this.dialog) {
+        // A dialog shows the linked collab in its place.
+        this.links = [url];
+        this.at = 0;
+      } else {
+        // Another collab: in a dialog, as from the sidebar.
+        openCollab(url);
+        return;
       }
       this.open(cx);
       return;
@@ -625,8 +651,10 @@ export class Pane {
       });
     if (!checking()) {
       this.live.healLater(cx);
-      this.syncLinks();
-      this.takeShow(cx);
+      if (!this.dialog) {
+        this.syncLinks();
+        this.takeShow(cx);
+      }
       if (this.live.any && !this.naming && this.links.some((l) => !this.names.has(l))) {
         this.naming = true;
         cx.timer.after(0, (cx) => this.loadNames(cx));
@@ -759,6 +787,23 @@ export class Pane {
       );
   }
 
+  // An icon button of the dialog's title row (Put in pane, Close).
+  headButton(t, id, icon, tip, act) {
+    return h_flex()
+      .id(id)
+      .size(24)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .text_color(t.dim)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip)
+      .on_click(() => act())
+      .child(svg(icon).size(14));
+  }
+
   renderHead(t, c) {
     const name = (id) => (id === this.live.me ? "you" : this.live.name(id));
     const [label, color] = STATUS[c.status] ?? [c.status, "dim"];
@@ -773,7 +818,17 @@ export class Pane {
       .py(10)
       .border_b(1)
       .border_color(t.border)
-      .child(div().text_size(17).font_semibold().child(c.name))
+      .child(
+        h_flex()
+          .gap(8)
+          .items_start()
+          .child(div().flex_1().min_w(0).text_size(17).font_semibold().child(c.name))
+          .when(this.dialog, (el) =>
+            el
+              .child(this.headButton(t, "head-put", "mods/collabs/panel-right.svg", "Put in pane: show it in this tab's collab pane, beside your terminals", () => this.putInPane()))
+              .child(this.headButton(t, "dialog-close", "mods/pane/close.svg", "Close (Esc)", () => this.closeDialog())),
+          ),
+      )
       .child(
         h_flex()
           .gap(8)
@@ -1183,7 +1238,7 @@ export class Pane {
           .when(!closed, (el) =>
             el
               .child(
-                strong("act-join", () => openJoin(c.link), !r && !on)
+                strong("act-join", () => openJoin(c.link, this.dialog ? [props()?.overlay, props()?.under].filter(Boolean) : []), !r && !on)
                   .when(on, (el) => el.tooltip("Start another agent on this collab"))
                   .child(on ? "Add agent…" : "Join…"),
               )
