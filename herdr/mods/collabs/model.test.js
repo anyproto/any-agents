@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, runningJoiners, receiptPath, receiptAnimal, attachmentIds, attachmentCards, fileKind, riskyFile, cacheName, fileSize, codeBlock, IMAGE_MAX, TEXT_MAX, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, runningJoiners, receiptPath, receiptAnimal, attachmentIds, attachmentCards, fileKind, editorLanguage, parseDiff, riskyFile, cacheName, fileSize, IMAGE_MAX, TEXT_MAX, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -609,22 +609,25 @@ test("attachmentIds: this space's file cards, in key order, safe ids only", () =
   assert.deepEqual(attachmentIds({ attachments: null }, "sp"), []);
 });
 
-test("fileKind: images, markdown and text preview within their limits; the rest doesn't", () => {
+test("fileKind: images, markdown, diffs and code preview within their limits; the rest doesn't", () => {
   assert.equal(fileKind({ name: "shot.png", mime: "image/png", size: 1000 }), "image");
   assert.equal(fileKind({ name: "logo.svg", mime: "image/svg+xml", size: 1000 }), "image");
   assert.equal(fileKind({ name: "huge.png", mime: "image/png", size: IMAGE_MAX + 1 }), null);
   assert.equal(fileKind({ name: "notes.md", mime: "text/markdown", size: 2243 }), "markdown");
-  assert.equal(fileKind({ name: "x.patch", mime: "text/plain", size: 47296 }), "text");
-  assert.equal(fileKind({ name: "a.json", mime: "application/json", size: 10 }), "text");
-  assert.equal(fileKind({ name: "main.go", mime: "", size: 10 }), "text");
-  assert.equal(fileKind({ name: "Makefile", mime: "", size: 10 }), "text");
+  assert.equal(fileKind({ name: "x.patch", mime: "text/plain", size: 47296 }), "diff");
+  assert.equal(fileKind({ name: "changes", mime: "text/x-diff", size: 10 }), "diff");
+  assert.equal(fileKind({ name: "a.json", mime: "application/json", size: 10 }), "code");
+  assert.equal(fileKind({ name: "main.go", mime: "", size: 10 }), "code");
+  assert.equal(fileKind({ name: "Makefile", mime: "", size: 10 }), "code");
+  assert.equal(fileKind({ name: "run.log", mime: "text/plain", size: 10 }), "code");
+  assert.equal(fileKind({ name: "big.patch", mime: "text/plain", size: TEXT_MAX + 1 }), null);
   assert.equal(fileKind({ name: "big.log", mime: "text/plain", size: TEXT_MAX + 1 }), null);
   assert.equal(fileKind({ name: "clip.mp4", mime: "video/mp4", size: 10 }), null); // no video player
   assert.equal(fileKind({ name: "doc.pdf", mime: "application/pdf", size: 10 }), null);
   assert.equal(fileKind({ name: "a.zip", mime: "application/zip", size: 10 }), null);
 });
 
-test("riskyFile, cacheName, fileSize, codeBlock", () => {
+test("riskyFile, cacheName, fileSize", () => {
   for (const n of ["run.command", "x.sh", "setup.exe", "a.pkg", "b.dmg", "c.jar", "d.ps1", "e.desktop", "F.APP"]) assert.equal(riskyFile(n), true, n);
   for (const n of ["notes.md", "shot.png", "x.patch", "clip.mp4", "doc.pdf"]) assert.equal(riskyFile(n), false, n);
   assert.equal(cacheName("review-notes.md"), "review-notes.md");
@@ -638,8 +641,6 @@ test("riskyFile, cacheName, fileSize, codeBlock", () => {
   assert.equal(fileSize(2243), "2.2 KB");
   assert.equal(fileSize(47296), "46 KB");
   assert.equal(fileSize(3.1 * 1024 * 1024), "3.1 MB");
-  assert.equal(codeBlock("a"), "```\na\n```");
-  assert.equal(codeBlock("x ```` y"), "`````\nx ```` y\n`````");
 });
 
 test("attachmentCards: keyed a1… (a01… from ten), read back in the same order", () => {
@@ -650,4 +651,38 @@ test("attachmentCards: keyed a1… (a01… from ten), read back in the same orde
   assert.deepEqual(Object.keys(map).slice(0, 2), ["a01", "a02"]);
   assert.deepEqual(attachmentIds({ attachments: map }, "sp"), ten.map((_, i) => `F${i}`));
   assert.deepEqual(attachmentCards([]), {});
+});
+
+test("editorLanguage: as the Files panel picks it, by extension, else by mime; plain text otherwise", () => {
+  const L = (name, mime = "") => editorLanguage({ name, mime });
+  assert.equal(L("debug-stat.json", "application/json"), "json");
+  assert.equal(L("a.ts"), "js");
+  assert.equal(L("conf.toml"), "yaml");
+  assert.equal(L("x.yml"), "yaml");
+  assert.equal(L("main.go"), "go");
+  assert.equal(L("run.log"), "txt");
+  assert.equal(L("notes.txt"), "txt");
+  assert.equal(L("payload", "application/json"), "json");
+  assert.equal(L("whatever.unknown", "text/plain"), "txt");
+  assert.equal(L("Makefile"), "makefile");
+});
+
+test("parseDiff: rows by kind with line numbers, hunk bodies by their counts", () => {
+  const rows = parseDiff([
+    "diff --git a/q.sql b/q.sql",
+    "--- a/q.sql",
+    "+++ b/q.sql",
+    "@@ -10,3 +10,3 @@ select",
+    " keep",
+    "--- a comment removed",
+    "+++ added, though it looks like a header",
+    "\\ No newline at end of file",
+    "@@ -20 +20 @@",
+    "-x\ty",
+    "+y",
+    "",
+  ].join("\n"));
+  assert.deepEqual(rows.map((r) => `${r.kind}${r.number ?? ""}`), ["h", "h", "h", "@", " 10", "-11", "+11", "h", "@", "-20", "+20"]);
+  assert.equal(rows[9].text, "-x    y"); // a tab as spaces
+  assert.deepEqual(parseDiff(""), [{ kind: "h", text: "" }]);
 });

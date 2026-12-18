@@ -31,9 +31,13 @@ goes through an agent.
   its request shown; elsewhere **Hide request** is remembered for every
   pane.
 - **Attachments:** files posted with a message (`collab say --attach`)
-  show under it, with their size. A click opens a preview: images,
-  Markdown and other text show in herdr; video, PDFs and the rest say they
-  have no preview. **Open in default app** downloads it and opens it, only
+  show under it, with their size. A click opens a preview: images show;
+  Markdown is rendered; a patch is drawn like the Changes panel (added and
+  removed lines tinted); JSON, code, logs and other text open in herdr's
+  read-only editor, highlighted by their language; video, PDFs and the
+  rest say they have no preview. The preview's maximize button (next to
+  ×) reopens it nearly as big as the window, and the choice is kept for
+  the next one. **Open in default app** downloads it and opens it, only
   when you press it; a file the system may run when opened (a script, an
   installer) is shown in its folder instead. Only files the collab lists as
   its own open; downloads are kept under `data/collabs/files` in herdr's

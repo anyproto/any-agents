@@ -586,16 +586,82 @@ const ext = (name) => {
   return i > 0 ? n.slice(i + 1) : n.includes("/") ? "" : n; // "Makefile" → "makefile"
 };
 
-// How a file previews in herdr: "image", "markdown", "text", or null (no
-// preview: video, PDF, archives, binaries, or over the limit).
+// How a file previews in herdr: "image", "markdown" (rendered), "diff"
+// (rows like the Changes panel), "code" (herdr's read-only editor), or null
+// (no preview: video, PDF, archives, binaries, or over the limit).
 export function fileKind(f) {
   const mime = String(f?.mime ?? "").toLowerCase();
   const e = ext(f?.name);
   const size = Number(f?.size) || 0;
   if (IMAGE_MIMES.has(mime) || (!mime && ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"].includes(e))) return size <= IMAGE_MAX ? "image" : null;
-  if (mime === "text/markdown" || e === "md" || e === "markdown") return size <= TEXT_MAX ? "markdown" : null;
-  if (TEXT_MIMES.test(mime) || TEXT_EXTS.has(e)) return size <= TEXT_MAX ? "text" : null;
-  return null;
+  const kind =
+    mime === "text/markdown" || e === "md" || e === "markdown"
+      ? "markdown"
+      : e === "patch" || e === "diff" || /^text\/x-(diff|patch)\b/.test(mime) || /^application\/x-(diff|patch)\b/.test(mime)
+        ? "diff"
+        : TEXT_MIMES.test(mime) || TEXT_EXTS.has(e)
+          ? "code"
+          : null;
+  return kind && size <= TEXT_MAX ? kind : null;
+}
+
+// The language herdr's editor highlights a file as (its syntect token or
+// extension), as the Files panel picks it, by the file's extension, else
+// its mime: "txt" is plain text.
+const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", yml: "yaml", jsonc: "json", jsonl: "json", ndjson: "json", svelte: "html", vue: "html", htm: "html", hpp: "cpp", cc: "cpp", bash: "sh", zsh: "sh", fish: "sh", env: "sh", log: "txt", csv: "txt", tsv: "txt", cfg: "txt", conf: "txt", ini: "txt", dockerfile: "sh" };
+const MIME_LANG = { "application/json": "json", "application/x-ndjson": "json", "application/xml": "xml", "text/xml": "xml", "text/html": "html", "text/css": "css", "application/javascript": "js", "text/javascript": "js", "application/x-sh": "sh", "text/x-sh": "sh", "application/x-yaml": "yaml", "application/yaml": "yaml", "application/sql": "sql" };
+export function editorLanguage(f) {
+  const e = ext(f?.name);
+  if (LANG[e]) return LANG[e];
+  if (e && TEXT_EXTS.has(e)) return e === "text" ? "txt" : e;
+  return MIME_LANG[String(f?.mime ?? "").toLowerCase().split(";")[0].trim()] ?? "txt";
+}
+
+// A patch as the Changes panel draws it: a row per line, { kind, number,
+// text }, kind "@" for a hunk's head, "+" added, "-" removed, " " context,
+// "h" anything else (diff --git, index, ---, +++, mode lines, "\ No newline
+// at end of file"). A hunk's body is the lines its head counts
+// (@@ -a,b +c,d @@), as git reads it: a removed "-- x" line is not a header.
+// number: the new side's line for context and added lines, the old side's
+// for removed ones. Tabs become spaces (the rows draw text as is).
+export function parseDiff(text) {
+  const rows = [];
+  let oldN = 0;
+  let newN = 0;
+  let oldLeft = 0;
+  let newLeft = 0;
+  for (const raw of String(text ?? "").replace(/\n$/, "").split("\n")) {
+    const line = raw.replace(/\t/g, "    ").replace(/\r$/, "");
+    if (oldLeft > 0 || newLeft > 0) {
+      if (line.startsWith("+")) {
+        rows.push({ kind: "+", number: newN++, text: line });
+        newLeft--;
+        continue;
+      }
+      if (line.startsWith("-")) {
+        rows.push({ kind: "-", number: oldN++, text: line });
+        oldLeft--;
+        continue;
+      }
+      if (line.startsWith(" ") || line === "") {
+        rows.push({ kind: " ", number: newN++, text: line });
+        oldN++;
+        oldLeft--;
+        newLeft--;
+        continue;
+      }
+      if (!line.startsWith("\\")) oldLeft = newLeft = 0; // something else ends the hunk
+    }
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      oldN = Number(hunk[1]);
+      newN = Number(hunk[3]);
+      oldLeft = hunk[2] === undefined ? 1 : Number(hunk[2]);
+      newLeft = hunk[4] === undefined ? 1 : Number(hunk[4]);
+      rows.push({ kind: "@", text: line });
+    } else rows.push({ kind: "h", text: line });
+  }
+  return rows;
 }
 
 // Files the system may run when opened (a Terminal script on macOS, an
@@ -622,13 +688,6 @@ export function fileSize(n) {
     u++;
   }
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[u]}`;
-}
-
-// Text in a Markdown code block, fenced longer than any backtick run in it.
-export function codeBlock(text) {
-  const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((m) => m[0].length));
-  const fence = "`".repeat(Math.max(3, longest + 1));
-  return `${fence}\n${text}\n${fence}`;
 }
 
 // A session's animal in a collab (its chat label, "Claude 🦊 (alice)", and

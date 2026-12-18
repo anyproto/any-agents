@@ -33,8 +33,13 @@ export function openCollab(link, under = null) {
 
 // Opens an attachment of a collab in its preview dialog (file.js).
 // at: { space, collab: <collab id>, file: <file id>, addr: the any server }.
+// 900 px wide, 85% of the window high; nearly all of the window once
+// maximized (the dialog's toggle, remembered): herdr's dialogs keep the
+// size they open at.
+export const PREVIEW_MAX_KEY = "collabs.previewMax";
 export function openFile(at) {
-  openOverlay({ mod: "collabs", props: { part: "file", ...at }, kind: "dialog", width: 900, height: 0.85 });
+  const max = Boolean(shared(PREVIEW_MAX_KEY));
+  openOverlay({ mod: "collabs", props: { part: "file", ...at }, kind: "dialog", width: max ? 0.97 : 900, height: max ? 0.95 : 0.85 });
 }
 
 export function openInbox() {
