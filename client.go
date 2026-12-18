@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const defaultRequestTimeout = 90 * time.Second
+
 // Client is the thin HTTP layer over the local any server. Every method
 // maps 1:1 onto one route; shapes follow any's docs/03-api.md.
 type Client struct {
@@ -22,7 +24,7 @@ type Client struct {
 }
 
 func NewClient() *Client {
-	return &Client{base: "http://" + resolveAddr(), hc: &http.Client{Timeout: 90 * time.Second}}
+	return &Client{base: "http://" + resolveAddr(), hc: &http.Client{Timeout: defaultRequestTimeout}}
 }
 
 type apiError struct {

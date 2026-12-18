@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -8,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Keep the checked descriptors until the command ends. A build may
@@ -100,17 +103,22 @@ func fileLabel(f FileInfo) string {
 
 func collabFileCmd(c *Client, st *State, verb string, args []string) error {
 	var output string
+	var timeout time.Duration
 	fs, pos := parseArgs("collab "+verb, args, func(fs *flag.FlagSet) {
 		spaceFlag(fs)
 		if verb == "get" {
 			fs.StringVar(&output, "o", "", "new output path")
+			fs.DurationVar(&timeout, "timeout", defaultRequestTimeout, "time limit for the full download (e.g. 5m)")
 		}
 	})
 	if verb == "files" && len(pos) != 1 {
 		return fmt.Errorf("usage: collab files <collab>")
 	}
 	if verb == "get" && (len(pos) != 2 || pos[1] == "" || output == "" || output == "-") {
-		return fmt.Errorf("usage: collab get <collab> <filename|file-id> -o <new path>")
+		return fmt.Errorf("usage: collab get <collab> <filename|file-id> -o <new path> [--timeout D]")
+	}
+	if verb == "get" && timeout <= 0 {
+		return fmt.Errorf("--timeout must be positive (e.g. 5m)")
 	}
 	sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String(), false)
 	if err != nil {
@@ -137,7 +145,11 @@ func collabFileCmd(c *Client, st *State, verb string, args []string) error {
 	if err != nil {
 		return err
 	}
-	return saveCollabFile(c, sp.Id, f, output)
+	err = saveCollabFile(boundedClient(c, timeout), sp.Id, f, output)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("download timed out after %s, retry with a longer --timeout: %w", timeout, err)
+	}
+	return err
 }
 
 // An exact ID stays usable even if someone uploads a file named after it.

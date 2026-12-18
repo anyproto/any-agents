@@ -1468,7 +1468,7 @@ func testCollabAttachments(t *testing.T) {
 		t.Fatalf("expected two IDs for repro.go in %s", out)
 	}
 	dest := filepath.Join(dir, "copy.log")
-	runCLI(t, owner, "collab", "get", link, "worker output.log", "-o", dest)
+	runCLI(t, owner, "collab", "get", link, "worker output.log", "-o", dest, "--timeout", "5m")
 	if readFile(t, dest) != content {
 		t.Fatal("download by name differs from input")
 	}

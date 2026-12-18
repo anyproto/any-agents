@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAttachmentInputs(t *testing.T) {
@@ -192,6 +195,55 @@ func TestCollabFileDownload(t *testing.T) {
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != "xyz" {
 		t.Fatal(string(b), err)
+	}
+}
+
+func TestCollabGetTimeout(t *testing.T) {
+	st := privateState()
+	st.space("team").SetupVersion = setupVersion
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/spaces/team/objects/c":
+			fmt.Fprint(w, `{"record":{"any":{"type":"tcollab"}}}`)
+		case "/v1/spaces/team/files":
+			fmt.Fprint(w, `{"files":[{"objectId":"c","fileId":"f","name":"run.log","size":3}]}`)
+		case "/v1/spaces/team/files/f/content":
+			fmt.Fprint(w, "ab")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(300 * time.Millisecond):
+				fmt.Fprint(w, "c")
+			}
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	})
+	c.hc.Timeout = 200 * time.Millisecond
+	dir := t.TempDir()
+	path := filepath.Join(dir, "run.log")
+	get := func(limit string) error {
+		return collabFileCmd(c, st, "get", []string{"any://o/team/c", "run.log", "-o", path, "--timeout", limit})
+	}
+	for _, limit := range []string{"0", "-1s"} {
+		if err := get(limit); err == nil || !strings.Contains(err.Error(), "must be positive") {
+			t.Fatalf("timeout %s: %v", limit, err)
+		}
+	}
+	if err := get("100ms"); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "--timeout") {
+		t.Fatalf("expected download timeout with retry hint, got %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("after timeout: %v, %v", files, err)
+	}
+	if err := get("5m"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "abc" {
+		t.Fatalf("retry: %q, %v", b, err)
+	}
+	if c.hc.Timeout != 200*time.Millisecond {
+		t.Fatal("download changed the shared client timeout")
 	}
 }
 

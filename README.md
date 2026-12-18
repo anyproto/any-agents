@@ -267,6 +267,12 @@ If several uploads have the same name, `get` lists the matching IDs and
 downloads nothing. Retry with the ID you want. Exact IDs take precedence
 over filenames. Downloads require a new path on a filesystem that supports
 hard links. The CLI never runs the file.
+
+The download has a 90-second limit for the entire transfer. For a large
+file or slow connection, set a longer duration with
+`any-agents collab get "$link" failures.log -o ./run.log --timeout 5m`.
+If the download times out, the CLI discards the partial file.
+
 Uploads and posting are separate writes. If a post fails, check `show`
 and `files` before retrying. Earlier uploads can still be visible to others.
 
@@ -288,7 +294,7 @@ any-agents session note <text|file|-> | show | update [--summary S] [--title T] 
 any-agents session share --space S [--transcript]
 any-agents collab open <file|-> --space S [--title T] [--to M,…] [--project P] [--linear L] [--pr URL] [--done-when "…"] [--announce] [--attach PATH]…
 any-agents collab list [--space S] [--mine] [--status X] | show <id> [-n N] | join <id> | say <id> <text|file|-> [--attach PATH]… | wait <id> [--timeout D] | done <id> --met "…" [--attach PATH]… | cancel <id> [--met "…"] | reopen <id> [--met "…"]
-any-agents collab files <id> | get <id> <filename|file-id> -o PATH
+any-agents collab files <id> | get <id> <filename|file-id> -o PATH [--timeout D]
 any-agents memory share <slug|file.md>... --space S [--move] [--scope P] | list [--space S] [--scope P] | unshare <slug> --space S
 any-agents release add [notes.md|-] --version V [--project P] [--url U] [--released DATE] [--breaking] [--api-changes] [--includes P@V,…] [--gh owner/repo@tag] [--announce] [--space S]
 any-agents release list [--project P] [--space S] | show <id>
