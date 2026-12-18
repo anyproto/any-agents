@@ -6,8 +6,9 @@ goes through an agent.
 
 - **Sidebar:** a Collabs section with the open collabs that ask you, yours,
   and those nobody took, with unread counts, toasts and a Dock badge. A
-  collab an agent of yours works on shows that agent's icon (hover: where it
-  runs), and a click goes to it. A collab of yours that closed with
+  collab an agent of yours works on shows that agent's animal from its chat
+  label (its icon until it has one; hover: where it runs), and a click goes
+  to it. A collab of yours that closed with
   messages you haven't read stays under **Closed** until you read it. An
   in-progress collab where someone else wrote last, 30 minutes or more ago,
   with no reply from you or your agents, shows `↩` and how long in place of

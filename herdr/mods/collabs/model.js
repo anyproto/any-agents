@@ -542,9 +542,24 @@ export function agentLinks(sessions, panes, open, machines = []) {
     const p = panes.find((x) => x.terminal === terminal);
     if (!p || !(p.app || p.status || p.program?.agent)) continue;
     if (p.cwd && s.cwd && !inside(p.cwd, s.cwd) && !inside(s.cwd, p.cwd)) continue;
-    for (const link of new Set(s.collabs)) if (open.has(link)) out.push({ tab: p.tab, pane: p.pane, terminal, link });
+    for (const link of new Set(s.collabs)) if (open.has(link)) out.push({ tab: p.tab, pane: p.pane, terminal, link, sessionId: s.sessionId, remote: terminal.includes("/") });
   }
   return out;
+}
+
+// A session's animal in a collab (its chat label, "Claude 🦊 (alice)", and
+// its read receipt) is kept by any-agents on the session's machine, in
+// ~/.any-agents/collab/<collab id>.<session id>.read: { "animal": "🦊", … }.
+// The file name's session id is any-agents' fileSafe.
+const fileSafe = (s) => String(s ?? "").replace(/[^-_0-9a-zA-Z]/g, "_");
+export const receiptPath = (anyAgentsHome, collabId, sessionId) => `${anyAgentsHome}/collab/${collabId}.${fileSafe(sessionId)}.read`;
+export function receiptAnimal(text) {
+  try {
+    const a = JSON.parse(text ?? "")?.animal;
+    return typeof a === "string" ? a : "";
+  } catch {
+    return "";
+  }
 }
 
 // Resuming a closed agent's session: the tools that can, the command that

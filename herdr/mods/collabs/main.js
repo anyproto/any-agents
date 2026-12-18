@@ -12,13 +12,13 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, run, panes, agents, focused, shared, setShared, machines } from "herdr";
+import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, run, panes, agents, focused, shared, setShared, machines, readTextFile, home } from "herdr";
 import { Live } from "./live.js";
 import { Pane } from "./pane.js";
 import { Join } from "./join.js";
 import { openInbox, openCollab, showCollab } from "./open.js";
 import { errorLine } from "./ui.js";
-import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, sameTab, OPEN, lastMessage, turnSince, nextTurn } from "./model.js";
+import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, sameTab, OPEN, lastMessage, turnSince, nextTurn, parseLink, receiptPath, receiptAnimal } from "./model.js";
 import { lastMessageQuery } from "./queries.js";
 
 const TABS_KEY = "collabs.tabs"; // tab id → collab links of its agents
@@ -55,7 +55,9 @@ function programIcon(program, size, t) {
 // The most a collab's row shows of the agents of mine on it, and how
 // strongly: quieter than the title, as the word "agent" was.
 const ROW_AGENTS = 3;
-const AGENT_OPACITY = 0.55;
+const AGENT_OPACITY = 0.75;
+// How often an agent's animal is looked for again while it has none yet.
+const ANIMAL_RETRY = 15000;
 
 function openUrl(url) {
   if (!url) return;
@@ -81,6 +83,7 @@ export default class Collabs extends View {
     this.badge = undefined;
     this.tabsSent = null;
     this.entries = []; // live agents' collabs, from link()
+    this.animals = new Map(); // "<collab id>|<session id>" → { animal, at, busy }: loadAnimals
     this.lasts = new Map(); // collab id → { sig, creator, at }: its newest message as of the row's sig
     this.turnAt = null; // when the armed render for the next your-turn mark runs
     try {
@@ -100,11 +103,12 @@ export default class Collabs extends View {
   // user closed is not added again. Focus goes back where it was.
   // Runs on every subscription event (changed) and after a render that
   // follows a change of herdr's panes or focus: nothing polls.
-  link() {
+  link(cx) {
     if (!this.live.ready) return;
     const open = new Set(this.live.collabs().filter((c) => OPEN.includes(c.status)).map((c) => c.link));
     const ps = panes();
     const entries = (this.entries = agentLinks(this.live.sessions(), ps, open, machines()));
+    if (cx) this.loadAnimals(cx);
     const tabs = {};
     for (const e of entries) if (!(tabs[e.tab] ??= []).includes(e.link)) tabs[e.tab].push(e.link);
     const json = JSON.stringify(tabs);
@@ -131,7 +135,7 @@ export default class Collabs extends View {
     this.view = inbox(collabs, me);
     if (this.part === "block" && this.live.ready) {
       this.tell(collabs, me);
-      this.link();
+      this.link(cx);
     }
     if (this.part === "block") this.fetchLasts(cx);
     cx.notify();
@@ -190,7 +194,7 @@ export default class Collabs extends View {
       .join(",")}`;
     if (sig === this.linkSig) return;
     this.linkSig = sig;
-    cx.timer.after(0, () => this.link());
+    cx.timer.after(0, (cx) => this.link(cx));
   }
 
   // Toasts and the badge, from the block only.
@@ -226,8 +230,41 @@ export default class Collabs extends View {
     return this.part === "block" ? this.renderBlock(cx) : this.renderInbox(cx);
   }
 
-  // The agents of mine on a collab, as their icons (as in the Agents list),
-  // with where they run on hover; "agent" for one herdr has no icon for.
+  // The animals of the agents of mine on collabs (their chat labels, "Claude
+  // 🦊"), from any-agents' files on this computer: one found stays; one
+  // not chosen yet (the agent hasn't read or written the collab) is looked
+  // for again at most every ANIMAL_RETRY. An agent on another machine keeps
+  // its icon: its files are there.
+  loadAnimals(cx) {
+    const now = Date.now();
+    for (const e of this.entries) {
+      const id = parseLink(e.link)?.id;
+      if (e.remote || !e.sessionId || !id) continue;
+      const key = `${id}|${e.sessionId}`;
+      const had = this.animals.get(key);
+      if (had && (had.animal || had.busy || now - had.at < ANIMAL_RETRY)) continue;
+      this.animals.set(key, { animal: "", at: now, busy: true });
+      cx.spawn(async (cx) => {
+        let animal = "";
+        try {
+          animal = receiptAnimal(await readTextFile(receiptPath(`${home()}/.any-agents`, id, e.sessionId)));
+        } catch {
+          // not there yet
+        }
+        this.animals.set(key, { animal, at: Date.now(), busy: false });
+        if (animal) cx.notify();
+      });
+    }
+  }
+
+  animalOf(e) {
+    const id = parseLink(e.link)?.id;
+    return (id && e.sessionId && this.animals.get(`${id}|${e.sessionId}`)?.animal) || "";
+  }
+
+  // The agents of mine on a collab, as their animals (the ones in the chat),
+  // else their icons (as in the Agents list), with where they run on hover;
+  // "agent" for one with neither.
   agentMarks(t, c) {
     const ps = panes();
     const ag = agents();
@@ -236,11 +273,14 @@ export default class Collabs extends View {
     const tip = mine
       .map((e) => {
         const a = ag.find((x) => x.pane === e.pane);
-        const name = ps.find((p) => p.pane === e.pane)?.program?.name ?? "Agent";
+        const name = [ps.find((p) => p.pane === e.pane)?.program?.name ?? "Agent", this.animalOf(e)].filter(Boolean).join(" ");
         return [name, a ? [a.space_name, a.tab_name].filter(Boolean).join(" / ") : ""].filter(Boolean).join(" · ");
       })
       .join("\n");
-    const icons = mine.slice(0, ROW_AGENTS).map((e) => programIcon(ps.find((p) => p.pane === e.pane)?.program, 14, t));
+    const icons = mine.slice(0, ROW_AGENTS).map((e) => {
+      const animal = this.animalOf(e);
+      return animal ? div().flex_none().text_size(13).child(animal) : programIcon(ps.find((p) => p.pane === e.pane)?.program, 14, t);
+    });
     return h_flex()
       .id(`collab-agents-${c.id}`)
       .flex_none()

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, runningJoiners, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, runningJoiners, receiptPath, receiptAnimal, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -172,7 +172,7 @@ test("join helpers", async () => {
 
 test("agentLinks maps live agents' collabs to their tabs", async () => {
   const { agentLinks } = await import("./model.js");
-  const s = (terminal, collabs, cwd, at) => ({ terminal, collabs, cwd, modifiedAt: at });
+  const s = (terminal, collabs, cwd, at) => ({ terminal, collabs, cwd, modifiedAt: at, sessionId: `S${at}` });
   const panes = [
     { pane: "p1", terminal: "t1", tab: "A", app: "claude-code", cwd: "/r/x" },
     { pane: "p2", terminal: "t2", tab: "B", app: null, status: null, cwd: "/r/y" }, // a shell now
@@ -186,8 +186,8 @@ test("agentLinks maps live agents' collabs to their tabs", async () => {
     open,
   );
   assert.deepEqual(got, [
-    { tab: "C", pane: "p3", terminal: "t3", link: "L2" },
-    { tab: "A", pane: "p1", terminal: "t1", link: "L1" },
+    { tab: "C", pane: "p3", terminal: "t3", link: "L2", sessionId: "S4", remote: false },
+    { tab: "A", pane: "p1", terminal: "t1", link: "L1", sessionId: "S2", remote: false },
   ]);
   // a folder mismatch drops the pair (a reused id in another folder)
   assert.deepEqual(agentLinks([s("t1", ["L1"], "/elsewhere", 1)], panes, open), []);
@@ -195,7 +195,7 @@ test("agentLinks maps live agents' collabs to their tabs", async () => {
 
 test("agentLinks finds an agent on another machine by its session's host", async () => {
   const { agentLinks } = await import("./model.js");
-  const s = (host, terminal, link) => ({ host, terminal, collabs: [link], cwd: "/r/x", modifiedAt: 1 });
+  const s = (host, terminal, link) => ({ host, terminal, collabs: [link], cwd: "/r/x", modifiedAt: 1, sessionId: `S-${link}` });
   const panes = [
     { pane: "p1", terminal: "t1", tab: "A", app: "claude-code", cwd: "/r/x" },
     { pane: "box/p9", terminal: "box/t1", tab: "box/B", app: "antigravity", cwd: "/r/x" },
@@ -203,8 +203,8 @@ test("agentLinks finds an agent on another machine by its session's host", async
   const open = new Set(["L1", "L2"]);
   const machines = [{ name: "box", layout: "ready" }];
   assert.deepEqual(agentLinks([s("here", "t1", "L1"), s("Box.lan", "t1", "L2")], panes, open, machines), [
-    { tab: "A", pane: "p1", terminal: "t1", link: "L1" },
-    { tab: "box/B", pane: "box/p9", terminal: "box/t1", link: "L2" },
+    { tab: "A", pane: "p1", terminal: "t1", link: "L1", sessionId: "S-L1", remote: false },
+    { tab: "box/B", pane: "box/p9", terminal: "box/t1", link: "L2", sessionId: "S-L2", remote: true },
   ]);
   // without the machine connected, its session takes no local terminal
   assert.deepEqual(agentLinks([s("box", "t1", "L2")], panes.slice(1), open, []), []);
@@ -584,4 +584,13 @@ test("runningJoiners: agents any-agents knows, this tab's first, then the most r
   // a machine-qualified tab is the same tab
   assert.equal(runningJoiners(agents, panes, "C")[0].address, "mac/t4");
   assert.deepEqual(runningJoiners(null, null, "B"), []);
+});
+
+test("receiptPath and receiptAnimal: where any-agents keeps a session's animal in a collab", () => {
+  assert.equal(receiptPath("/h/.any-agents", "bafyC", "01a284cf-d58c-7581"), "/h/.any-agents/collab/bafyC.01a284cf-d58c-7581.read");
+  assert.equal(receiptPath("/h/.any-agents", "bafyC", "a/b:c d"), "/h/.any-agents/collab/bafyC.a_b_c_d.read"); // any-agents' fileSafe
+  assert.equal(receiptAnimal('{"animal":"🐪","msg":"m1"}'), "🐪");
+  assert.equal(receiptAnimal('{"msg":"m1"}'), "");
+  assert.equal(receiptAnimal(null), "");
+  assert.equal(receiptAnimal("not json"), "");
 });
