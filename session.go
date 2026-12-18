@@ -68,10 +68,13 @@ func sessionStart(c *Client, st *State, tool Tool, sessionId, cwd, source string
 	var objectId string
 	if row != nil {
 		objectId, _ = row["id"].(string)
-		// A resumed session may sit in another terminal, or in none.
-		if err := c.SetProperties(sp.Id, objectId, sp.owner("session"), props(sp, "session", map[string]any{
-			"status": []string{"active"}, "machine": linkList([]string{sp.MachineObjectId}), "terminal": terminalVal(term),
-		})); err == nil {
+		// A resumed session may sit in another terminal. One that names
+		// none keeps the terminal it had (see syncSessionTerminal).
+		patch := map[string]any{"status": []string{"active"}, "machine": linkList([]string{sp.MachineObjectId})}
+		if term != "" {
+			patch["terminal"] = term
+		}
+		if err := c.SetProperties(sp.Id, objectId, sp.owner("session"), props(sp, "session", patch)); err == nil && term != "" {
 			saveTerminal(sp, sessionId, term)
 		}
 		_ = c.MarkdownAppend(sp.Id, objectId, fmt.Sprintf("\nResumed %s (%s).\n", now.Format(time.RFC3339), source))
@@ -193,14 +196,6 @@ func terminalId() string {
 	return ""
 }
 
-// terminalVal is the property value: no terminal clears it.
-func terminalVal(term string) any {
-	if term == "" {
-		return nil
-	}
-	return term
-}
-
 func sessionFile(sessionId, ext string) string {
 	return filepath.Join(stateDir(), "session", fileSafe(sessionId)+ext)
 }
@@ -226,10 +221,15 @@ func saveTerminal(sp *Space, sessionId, term string) {
 // syncSessionTerminal writes the terminal when it is not the one this
 // session last wrote: a session started before the property existed, or
 // one that moved to another terminal without a session start.
+//
+// A hook that names no terminal writes nothing: the terminal recorded
+// stays. Codex runs a thread's hooks and commands in its app-server
+// daemon once the thread moved there, outside the terminal its TUI still
+// runs in, so "no terminal" there doesn't mean the session left it.
 func syncSessionTerminal(c *Client, st *State, sessionId string) error {
 	sp := st.private()
 	term := terminalId()
-	if sessionId == "" || sp.prop("session", "terminal") == "" || term == lastTerminal(sessionId) {
+	if sessionId == "" || term == "" || sp.prop("session", "terminal") == "" || term == lastTerminal(sessionId) {
 		return nil
 	}
 	row := sessionById(c, sp, sessionId)
@@ -238,7 +238,7 @@ func syncSessionTerminal(c *Client, st *State, sessionId string) error {
 	}
 	objectId, _ := row["id"].(string)
 	if err := c.SetProperties(sp.Id, objectId, sp.owner("session"), props(sp, "session", map[string]any{
-		"terminal": terminalVal(term),
+		"terminal": term,
 	})); err != nil {
 		return err
 	}
