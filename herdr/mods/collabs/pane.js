@@ -9,11 +9,11 @@
 
 import { div, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
-import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home, closeOverlay } from "herdr";
+import { props, theme, checking, exec, window, run, panes, focused, shared, setShared, settings, spaces, machines, home, closeOverlay, pickFiles } from "herdr";
 import { Live } from "./live.js";
-import { decodeCollab, decodeSession, globalLink, sameTab, sessionTerminal, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, closeTab, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde } from "./model.js";
+import { decodeCollab, decodeSession, globalLink, sameTab, sessionTerminal, waitingFor, prLabel, ago, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, topOf, anchorFor, bodyHeight, SPLIT_MIN, DIVIDER_H, closeTab, authorColors, authorPalette, shortTitle, spaceFor, toolName, tilde, attachmentIds, attachmentCards, fileSize } from "./model.js";
 import { chatQuery, rowQuery, collabSessionsQuery } from "./queries.js";
-import { openJoin, openCollab, startAgent, showCollab, SHOW_KEY, closedIn, setClosed } from "./open.js";
+import { openJoin, openCollab, openFile, startAgent, showCollab, SHOW_KEY, closedIn, setClosed } from "./open.js";
 import { findResumable } from "./resume.js";
 import { errorLine } from "./ui.js";
 
@@ -45,6 +45,12 @@ const END_SLACK = 16;
 // After the user sends, the chat follows their message even if they had
 // scrolled up, for this long.
 const SENT_FOLLOW = 5000;
+// How often the shown collab's file list is asked for again while a message
+// names a file it lacks.
+const FILES_EVERY = 5000;
+// A chat message takes at most this many files (the any server's limit).
+const ATTACH_MAX = 32;
+const UPLOAD_TIMEOUT = 600000;
 // A long message folds to this height, its last FADE_H px fading out.
 const FOLDED_H = 160;
 const FADE_H = 48;
@@ -71,6 +77,9 @@ function scrolledY(h) {
   return Math.min(h.offset().y, Math.max(0, h.content_size().height - h.viewport_size().height));
 }
 
+// A path's last part: the name a file is attached under.
+const baseName = (path) => String(path ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "file";
+
 function openUrl(url) {
   if (!url) return;
   exec(window()?.platform === "macos" ? "open" : "xdg-open", [url]).catch(() => {});
@@ -88,6 +97,10 @@ export class Pane {
     this.at = 0;
     this.attached = new Set(); // links this tab's agents took part in while the pane was open
     this.bodyOpen = new Map(); // link → whether its request shows, where it has a choice of its own (requestShown)
+    this.files = new Map(); // file id → { fileId, name, size, mime }: the shown collab's attachments (loadFiles)
+    this.pending = []; // absolute paths of the files the next reply attaches
+    this.uploaded = new Map(); // path → its card, uploaded for a reply that wasn't posted yet
+    this.filesAt = 0; // when the list was last asked for
     this.hoverPick = -1; // the picker entry under the pointer
     this.live = new Live();
     this.rows = new Map();
@@ -295,6 +308,13 @@ export class Pane {
     this.bodyNat = null;
     this.bodyMore = false;
     this.bodyScroll.scroll_to_item(0);
+    this.files = new Map();
+    this.filesAt = 0;
+    if (this.uploadedFor !== this.links[this.at]) {
+      this.pending = [];
+      this.uploaded = new Map();
+      this.uploadedFor = this.links[this.at];
+    }
     const t = this.target;
     const sp = this.sp;
     if (!t || !sp) {
@@ -303,6 +323,7 @@ export class Pane {
       return;
     }
     this.headerSent = null;
+    this.loadFiles(cx);
     this.live.loadMembers(cx, sp, (cx) => {
       this.updateHeader();
       cx.notify();
@@ -331,6 +352,108 @@ export class Pane {
         ),
       );
     }
+  }
+
+  // The shown collab's files (names, sizes, types): the collab's own list,
+  // which is what says a file is the collab's. Asked again at most every
+  // FILES_EVERY while a message names one it lacks (still syncing here).
+  loadFiles(cx) {
+    const t = this.target;
+    const any = this.live.any;
+    if (!t || !any || Date.now() - this.filesAt < FILES_EVERY) return;
+    this.filesAt = Date.now();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await any.get(`/spaces/${encodeURIComponent(t.space)}/files?objectId=${encodeURIComponent(t.id)}`);
+        if (this.target?.id !== t.id) return;
+        const files = new Map();
+        for (const f of r?.files ?? []) if (f.objectId === t.id && f.fileId && !f.variantOf) files.set(f.fileId, f);
+        this.files = files;
+        cx.notify();
+      } catch {
+        // asked again with the next message that names a file
+      }
+    });
+  }
+
+  // An attachment's preview dialog (file.js).
+  openAttachment(fileId) {
+    const t = this.target;
+    if (!t || !this.files.has(fileId) || !this.live.any) return;
+    openFile({ space: t.space, collab: t.id, file: fileId, addr: this.live.any.addr });
+  }
+
+  // A message's files, under its text: a chip each (name, size); one the
+  // collab's list doesn't have yet reads as syncing and doesn't open.
+  renderFiles(t, m, ids) {
+    return h_flex()
+      .flex_wrap()
+      .gap(6)
+      .pt(2)
+      .children(
+        ids.map((id, i) => {
+          const f = this.files.get(id);
+          return h_flex()
+            .id(`mfile-${m.id}-${i}`)
+            .max_w(320)
+            .px(8)
+            .py(3)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .border(1)
+            .border_color(t.border)
+            .text_size(12)
+            .when(Boolean(f), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`${f.name}\nPreview, or open it`).on_click(() => this.openAttachment(id)))
+            .child(svg("mods/collabs/paperclip.svg").size(12).flex_none().text_color(t.muted))
+            .child(div().min_w(0).truncate().text_color(f ? t.foreground : t.dim).child(f ? f.name : "a file, still syncing"))
+            .when(Boolean(f), (el) => el.child(div().flex_none().text_color(t.dim).child(fileSize(f.size))));
+        }),
+      );
+  }
+
+  // The files the next reply attaches: a chip each, × takes it off.
+  renderPending(t) {
+    return h_flex()
+      .flex_wrap()
+      .gap(6)
+      .children(
+        this.pending.map((path, i) =>
+          h_flex()
+            .id(`pending-${i}`)
+            .max_w(300)
+            .pl(8)
+            .pr(3)
+            .py(2)
+            .gap(5)
+            .items_center()
+            .rounded(6)
+            .border(1)
+            .border_color(t.border)
+            .text_size(12)
+            .tooltip(path)
+            .child(svg("mods/collabs/paperclip.svg").size(12).flex_none().text_color(t.muted))
+            .child(div().min_w(0).truncate().child(baseName(path)))
+            .child(
+              h_flex()
+                .id(`pending-x-${i}`)
+                .size(16)
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Don't attach")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.removeAttachment(path, cx);
+                })
+                .child(svg("mods/pane/close.svg").size(10)),
+            ),
+        ),
+      );
   }
 
   // Whether a collab's request shows. In a dialog, and for a collab whose
@@ -448,6 +571,9 @@ export class Pane {
   // user is and counts what arrived below.
   chatChanged(cx) {
     const msgs = thread(this.messages.values());
+    // A message naming a file the list doesn't have yet (it came with it).
+    const space = this.target?.space;
+    if (msgs.some((m) => attachmentIds(m, space).some((id) => !this.files.has(id)))) this.loadFiles(cx);
     const first = !this.lastVer;
     const fresh = msgs.filter((m) => (m._ver?.id ?? "") > this.lastVer).length;
     const newest = msgs[msgs.length - 1]?._ver?.id ?? "";
@@ -596,13 +722,27 @@ export class Pane {
     const text = this.reply.value().trim();
     const sp = this.sp;
     const t = this.target;
-    if (!text || !sp || !t || this.busy) return;
+    const files = [...this.pending];
+    if ((!text && !files.length) || !sp || !t || this.busy) return;
     this.busy = true;
     this.sentAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        await this.live.any.post(`/spaces/${sp.id}/objects/${t.id}/chat/messages`, { text });
+        const cards = [];
+        for (const [i, path] of files.entries()) {
+          if (!this.uploaded.has(path)) {
+            this.note = `Attaching ${files.length > 1 ? `${i + 1} of ${files.length}: ` : ""}${baseName(path)}…`;
+            cx.notify();
+            this.uploaded.set(path, await this.upload(sp.id, t.id, path));
+          }
+          cards.push(this.uploaded.get(path));
+        }
+        const body = { text };
+        if (cards.length) body.attachments = attachmentCards(cards);
+        await this.live.any.post(`/spaces/${sp.id}/objects/${t.id}/chat/messages`, body);
         this.reply.set_value("");
+        this.pending = [];
+        this.uploaded = new Map();
         this.note = "";
         this.markRead(cx);
       } catch (e) {
@@ -611,6 +751,76 @@ export class Pane {
       this.busy = false;
       cx.notify();
     });
+  }
+
+  // Uploads one file to the collab (the raw file as the body; the server
+  // tells its type from the bytes and the name) and answers its card.
+  // Through curl: a mod reads no binary files.
+  async upload(space, collab, path) {
+    const name = baseName(path);
+    const url = `http://${this.live.any.addr}/v1/spaces/${encodeURIComponent(space)}/objects/${encodeURIComponent(collab)}/files?name=${encodeURIComponent(name)}`;
+    const r = await exec("curl", ["-sS", "-X", "POST", "-T", path, "--max-time", String(UPLOAD_TIMEOUT / 1000), "-w", "\n%{http_code}", url], {
+      timeout: UPLOAD_TIMEOUT + 10000,
+    });
+    const out = r.stdout ?? "";
+    const cut = out.lastIndexOf("\n");
+    const code = Number(out.slice(cut + 1));
+    const reply = out.slice(0, cut);
+    if (r.code !== 0 || code < 200 || code >= 300) {
+      let why = (r.stderr || "").trim().split("\n")[0];
+      try {
+        why = JSON.parse(reply)?.error?.message || JSON.parse(reply)?.message || why || reply;
+      } catch {
+        why = why || reply.slice(0, 200) || `HTTP ${code}`;
+      }
+      throw new Error(`${name}: ${why}`);
+    }
+    const fileId = JSON.parse(reply)?.fileId;
+    if (!fileId) throw new Error(`${name}: the server gave no file id`);
+    return { type: "file", link: `any://f/${space}/${fileId}` };
+  }
+
+  // Files for the next reply: from the picker or dropped on the pane.
+  // Folders and files already there are left out; ATTACH_MAX at most.
+  addAttachments(paths, cx) {
+    cx.spawn(async (cx) => {
+      let skipped = 0;
+      for (const path of paths ?? []) {
+        if (this.pending.includes(path)) continue;
+        if (this.pending.length >= ATTACH_MAX) {
+          this.note = `A message takes at most ${ATTACH_MAX} files.`;
+          break;
+        }
+        let isFile = false;
+        try {
+          isFile = (await exec("test", ["-f", path])).code === 0;
+        } catch {
+          // can't tell: left out
+        }
+        if (isFile) this.pending.push(path);
+        else skipped++;
+      }
+      if (skipped) this.note = skipped === 1 ? "Only files can be attached, not folders." : `${skipped} were not files and were left out.`;
+      cx.notify();
+    });
+  }
+
+  pickAttachments(cx) {
+    cx.spawn(async (cx) => {
+      let paths = null;
+      try {
+        paths = await pickFiles({ prompt: "Attach", multiple: true });
+      } catch {
+        // no picker here
+      }
+      if (paths?.length) this.addAttachments(paths, cx);
+    });
+  }
+
+  removeAttachment(path, cx) {
+    this.pending = this.pending.filter((p) => p !== path);
+    this.uploaded.delete(path);
+    cx.notify();
   }
 
   ask(action, cx) {
@@ -680,6 +890,7 @@ export class Pane {
       .size_full()
       .bg(t.background)
       .text_color(t.foreground)
+      .on_drop((event, cx) => this.addAttachments(event?.paths, cx))
       .on_mouse_down("left", (_e, cx) => {
         if (window()?.active) this.markRead(cx);
       });
@@ -1099,7 +1310,9 @@ export class Pane {
                       .on_click((_e, cx) => this.toggleFold(m, i, cx))
                       .child(folded ? "Show more" : "Show less"),
                   ),
-                );
+                )
+                // its files, last: under a folded text too
+                .when(attachmentIds(m, this.target?.space).length > 0, (el) => el.child(this.renderFiles(t, m, attachmentIds(m, this.target?.space))));
             })
           : [div().text_size(12).text_color(t.dim).child("No messages yet.")],
       )
@@ -1264,7 +1477,28 @@ export class Pane {
       .py(8)
       .border_t(1)
       .border_color(t.border)
-      .child(field(this.reply, "reply"))
+      .when(this.pending.length > 0, (el) => el.child(this.renderPending(t)))
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_1().min_w(0).child(field(this.reply, "reply")))
+          .child(
+            h_flex()
+              .id("reply-attach")
+              .size(30)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Attach files (or drop them here)")
+              .on_click((_e, cx) => this.pickAttachments(cx))
+              .child(svg("mods/collabs/paperclip.svg").size(15)),
+          ),
+      )
       .child(
         h_flex()
           .gap(6)

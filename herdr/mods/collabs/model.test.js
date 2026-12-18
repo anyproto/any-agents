@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, runningJoiners, receiptPath, receiptAnimal, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, runningJoiners, receiptPath, receiptAnimal, attachmentIds, attachmentCards, fileKind, riskyFile, cacheName, fileSize, codeBlock, IMAGE_MAX, TEXT_MAX, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -593,4 +593,61 @@ test("receiptPath and receiptAnimal: where any-agents keeps a session's animal i
   assert.equal(receiptAnimal('{"msg":"m1"}'), "");
   assert.equal(receiptAnimal(null), "");
   assert.equal(receiptAnimal("not json"), "");
+});
+
+test("attachmentIds: this space's file cards, in key order, safe ids only", () => {
+  const m = { attachments: {
+    a2: { type: "file", link: "any://f/sp/B2" },
+    a1: { type: "file", link: "any://f/sp/A1" },
+    a3: { type: "file", link: "any://f/other/C3" }, // another space
+    a4: { type: "file", link: "https://evil.example/x" },
+    a5: { type: "file", link: "any://f/sp/../x" }, // not an id
+    a6: { type: "file", link: "any://f/sp/A1" }, // twice
+  } };
+  assert.deepEqual(attachmentIds(m, "sp"), ["A1", "B2"]);
+  assert.deepEqual(attachmentIds({}, "sp"), []);
+  assert.deepEqual(attachmentIds({ attachments: null }, "sp"), []);
+});
+
+test("fileKind: images, markdown and text preview within their limits; the rest doesn't", () => {
+  assert.equal(fileKind({ name: "shot.png", mime: "image/png", size: 1000 }), "image");
+  assert.equal(fileKind({ name: "logo.svg", mime: "image/svg+xml", size: 1000 }), "image");
+  assert.equal(fileKind({ name: "huge.png", mime: "image/png", size: IMAGE_MAX + 1 }), null);
+  assert.equal(fileKind({ name: "notes.md", mime: "text/markdown", size: 2243 }), "markdown");
+  assert.equal(fileKind({ name: "x.patch", mime: "text/plain", size: 47296 }), "text");
+  assert.equal(fileKind({ name: "a.json", mime: "application/json", size: 10 }), "text");
+  assert.equal(fileKind({ name: "main.go", mime: "", size: 10 }), "text");
+  assert.equal(fileKind({ name: "Makefile", mime: "", size: 10 }), "text");
+  assert.equal(fileKind({ name: "big.log", mime: "text/plain", size: TEXT_MAX + 1 }), null);
+  assert.equal(fileKind({ name: "clip.mp4", mime: "video/mp4", size: 10 }), null); // no video player
+  assert.equal(fileKind({ name: "doc.pdf", mime: "application/pdf", size: 10 }), null);
+  assert.equal(fileKind({ name: "a.zip", mime: "application/zip", size: 10 }), null);
+});
+
+test("riskyFile, cacheName, fileSize, codeBlock", () => {
+  for (const n of ["run.command", "x.sh", "setup.exe", "a.pkg", "b.dmg", "c.jar", "d.ps1", "e.desktop", "F.APP"]) assert.equal(riskyFile(n), true, n);
+  for (const n of ["notes.md", "shot.png", "x.patch", "clip.mp4", "doc.pdf"]) assert.equal(riskyFile(n), false, n);
+  assert.equal(cacheName("review-notes.md"), "review-notes.md");
+  assert.equal(cacheName("../../etc/passwd"), "__.._etc_passwd"); // no slash, no leading dot
+  assert.equal(cacheName("a/b\\c:d"), "a_b_c_d");
+  assert.equal(cacheName(".hidden"), "_hidden");
+  assert.equal(cacheName(""), "file");
+  assert.equal(cacheName("x".repeat(200) + ".png").length, 120);
+  assert.ok(cacheName("x".repeat(200) + ".png").endsWith(".png"));
+  assert.equal(fileSize(512), "512 B");
+  assert.equal(fileSize(2243), "2.2 KB");
+  assert.equal(fileSize(47296), "46 KB");
+  assert.equal(fileSize(3.1 * 1024 * 1024), "3.1 MB");
+  assert.equal(codeBlock("a"), "```\na\n```");
+  assert.equal(codeBlock("x ```` y"), "`````\nx ```` y\n`````");
+});
+
+test("attachmentCards: keyed a1… (a01… from ten), read back in the same order", () => {
+  const card = (id) => ({ type: "file", link: `any://f/sp/${id}` });
+  assert.deepEqual(attachmentCards([card("X"), card("Y")]), { a1: card("X"), a2: card("Y") });
+  const ten = [...Array(10)].map((_, i) => card(`F${i}`));
+  const map = attachmentCards(ten);
+  assert.deepEqual(Object.keys(map).slice(0, 2), ["a01", "a02"]);
+  assert.deepEqual(attachmentIds({ attachments: map }, "sp"), ten.map((_, i) => `F${i}`));
+  assert.deepEqual(attachmentCards([]), {});
 });

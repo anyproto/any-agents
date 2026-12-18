@@ -30,6 +30,16 @@ goes through an agent.
   it; Esc closes it. A dialog, and a collab with no messages yet, opens with
   its request shown; elsewhere **Hide request** is remembered for every
   pane.
+- **Attachments:** files posted with a message (`collab say --attach`)
+  show under it, with their size. A click opens a preview: images,
+  Markdown and other text show in herdr; video, PDFs and the rest say they
+  have no preview. **Open in default app** downloads it and opens it, only
+  when you press it; a file the system may run when opened (a script, an
+  installer) is shown in its folder instead. Only files the collab lists as
+  its own open; downloads are kept under `data/collabs/files` in herdr's
+  folder. To attach files to your reply, use the paperclip next to it or
+  drop them on the pane (up to 32); they upload when you send, and a reply
+  may be files alone.
 - **Long chats:** long messages and long code blocks fold behind **Show
   more**, the header of the message you are reading stays pinned at the top
   (⌃ ⌄ move between messages), and each account has its own color, yours

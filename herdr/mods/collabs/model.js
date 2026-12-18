@@ -547,6 +547,90 @@ export function agentLinks(sessions, panes, open, machines = []) {
   return out;
 }
 
+// --- attachments ---
+// A chat message's files: its `attachments` cards { type: "file", link:
+// "any://f/<space>/<file id>" }, in key order, this space's only. Whether
+// one belongs to the collab is the collab's file list's to say (GET
+// /spaces/<space>/files?objectId=<collab>): a link alone is never followed.
+export function attachmentIds(m, space) {
+  const atts = m?.attachments;
+  if (!atts || typeof atts !== "object") return [];
+  const prefix = `any://f/${space}/`;
+  const ids = [];
+  for (const k of Object.keys(atts).sort()) {
+    const link = atts[k]?.link;
+    if (typeof link !== "string" || !link.startsWith(prefix)) continue;
+    const id = link.slice(prefix.length);
+    if (/^[A-Za-z0-9_-]{1,128}$/.test(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+// A message's attachments map from its cards, keyed as any-agents keys
+// them: a1…a9, or a01…a32 from ten on (keys sort in the cards' order).
+export function attachmentCards(cards) {
+  const width = cards.length >= 10 ? 2 : 1;
+  return Object.fromEntries(cards.map((c, i) => [`a${String(i + 1).padStart(width, "0")}`, c]));
+}
+
+// The preview limits: herdr's image loader takes up to 16 MiB, and text is
+// read whole.
+export const IMAGE_MAX = 16 * 1024 * 1024;
+export const TEXT_MAX = 1024 * 1024;
+const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml"]);
+const TEXT_MIMES = /^(text\/|application\/(json|xml|javascript|x-sh|x-yaml|yaml|toml|x-toml|x-patch|x-diff|sql|graphql|x-ndjson)\b)/;
+const TEXT_EXTS = new Set("txt log md markdown json jsonl ndjson yaml yml toml ini cfg conf csv tsv xml html css js mjs cjs ts tsx jsx go rs py rb java kt swift c h cc cpp hpp cs sh bash zsh fish sql graphql proto patch diff env gitignore dockerfile makefile".split(" "));
+const ext = (name) => {
+  const n = String(name ?? "").toLowerCase();
+  const i = n.lastIndexOf(".");
+  return i > 0 ? n.slice(i + 1) : n.includes("/") ? "" : n; // "Makefile" → "makefile"
+};
+
+// How a file previews in herdr: "image", "markdown", "text", or null (no
+// preview: video, PDF, archives, binaries, or over the limit).
+export function fileKind(f) {
+  const mime = String(f?.mime ?? "").toLowerCase();
+  const e = ext(f?.name);
+  const size = Number(f?.size) || 0;
+  if (IMAGE_MIMES.has(mime) || (!mime && ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"].includes(e))) return size <= IMAGE_MAX ? "image" : null;
+  if (mime === "text/markdown" || e === "md" || e === "markdown") return size <= TEXT_MAX ? "markdown" : null;
+  if (TEXT_MIMES.test(mime) || TEXT_EXTS.has(e)) return size <= TEXT_MAX ? "text" : null;
+  return null;
+}
+
+// Files the system may run when opened (a Terminal script on macOS, an
+// installer, an executable): offered as "Show in Finder", never opened.
+const RISKY = new Set("command tool terminal sh bash zsh csh ksh fish app pkg mpkg dmg jar exe msi bat cmd com ps1 psm1 vbs vbe js jse wsf wsh scr hta lnk url webloc inetloc workflow scpt applescript osascript action desktop appimage run bin deb rpm".split(" "));
+export const riskyFile = (name) => RISKY.has(ext(name));
+
+// The name a download is saved under: the file's own, made safe for a path
+// (its extension kept, for the default app).
+export function cacheName(name) {
+  const n = String(name ?? "").replace(/[\/\\:\0]/g, "_").replace(/^\.+/, "_").trim();
+  return (n || "file").slice(-120);
+}
+
+// "512 B", "2.2 KB", "47 KB", "3.1 MB".
+export function fileSize(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  const units = ["KB", "MB", "GB"];
+  let v = b / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[u]}`;
+}
+
+// Text in a Markdown code block, fenced longer than any backtick run in it.
+export function codeBlock(text) {
+  const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((m) => m[0].length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}\n${text}\n${fence}`;
+}
+
 // A session's animal in a collab (its chat label, "Claude 🦊 (alice)", and
 // its read receipt) is kept by any-agents on the session's machine, in
 // ~/.any-agents/collab/<collab id>.<session id>.read: { "animal": "🦊", … }.

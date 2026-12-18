@@ -16,6 +16,7 @@ import { props, theme, checking, notify, setBadge, closeOverlay, exec, window, r
 import { Live } from "./live.js";
 import { Pane } from "./pane.js";
 import { Join } from "./join.js";
+import { FilePreview } from "./file.js";
 import { openInbox, openCollab, showCollab } from "./open.js";
 import { errorLine } from "./ui.js";
 import { inbox, collabMatches, waitingFor, prLabel, changes, ago, agentLinks, sameTab, OPEN, lastMessage, turnSince, nextTurn, parseLink, receiptPath, receiptAnimal } from "./model.js";
@@ -67,9 +68,9 @@ function openUrl(url) {
 
 export default class Collabs extends View {
   init(_props, cx) {
-    this.part = ["block", "pane", "dialog", "join"].includes(props()?.part) ? props().part : "inbox";
-    if (this.part === "pane" || this.part === "dialog" || this.part === "join") {
-      this.pane = this.part === "join" ? new Join() : new Pane();
+    this.part = ["block", "pane", "dialog", "join", "file"].includes(props()?.part) ? props().part : "inbox";
+    if (["pane", "dialog", "join", "file"].includes(this.part)) {
+      this.pane = this.part === "join" ? new Join() : this.part === "file" ? new FilePreview() : new Pane();
       this.pane.init(cx, this.part === "dialog");
       return;
     }

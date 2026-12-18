@@ -31,6 +31,12 @@ export function openCollab(link, under = null) {
   openOverlay({ mod: "collabs", props: { part: "dialog", collabs: [link], tab: focused()?.tab ?? null, under }, kind: "dialog", width: 760, height: 0.85 });
 }
 
+// Opens an attachment of a collab in its preview dialog (file.js).
+// at: { space, collab: <collab id>, file: <file id>, addr: the any server }.
+export function openFile(at) {
+  openOverlay({ mod: "collabs", props: { part: "file", ...at }, kind: "dialog", width: 900, height: 0.85 });
+}
+
 export function openInbox() {
   openOverlay({ mod: "collabs", props: { part: "inbox" }, kind: "dialog", width: 680, height: 0.8 });
 }
