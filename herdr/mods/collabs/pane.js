@@ -701,6 +701,20 @@ export class Pane {
     cx.notify();
   }
 
+  // A message I posted counts as unread on my account until read is marked:
+  // marked up to it at once, by the id the post answered with (it hasn't
+  // come back through the chat's subscription yet).
+  markPosted(space, collab, posted) {
+    const id = posted?.recordIds?.[0];
+    if (!id) return;
+    this.lastRead = id;
+    this.live.any
+      .post(`/spaces/${space}/objects/${collab}/chat/messages/${id}/read`)
+      .catch(() => {
+        if (this.lastRead === id) this.lastRead = null;
+      });
+  }
+
   // Marks the chat read up to its newest message, in the user's account.
   markRead(cx) {
     const sp = this.sp;
@@ -739,12 +753,12 @@ export class Pane {
         }
         const body = { text };
         if (cards.length) body.attachments = attachmentCards(cards);
-        await this.live.any.post(`/spaces/${sp.id}/objects/${t.id}/chat/messages`, body);
+        const posted = await this.live.any.post(`/spaces/${sp.id}/objects/${t.id}/chat/messages`, body);
+        this.markPosted(sp.id, t.id, posted);
         this.reply.set_value("");
         this.pending = [];
         this.uploaded = new Map();
         this.note = "";
-        this.markRead(cx);
       } catch (e) {
         this.note = `Not sent: ${e?.message ?? e}`;
       }
@@ -840,7 +854,8 @@ export class Pane {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        await this.live.any.post(`/spaces/${sp.id}/objects/${c.id}/chat/messages`, { text: decisionText(action, words) });
+        const posted = await this.live.any.post(`/spaces/${sp.id}/objects/${c.id}/chat/messages`, { text: decisionText(action, words) });
+        this.markPosted(sp.id, c.id, posted);
         await this.live.any.post(`/spaces/${sp.id}/properties/${c.id}/set/${sp.type}`, { patch: decisionPatch(sp, c, action) });
         this.action = null;
         this.note = "";
