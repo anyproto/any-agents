@@ -646,10 +646,11 @@ func (c *Client) MarkdownPatch(space, objectId string, edits []MarkdownEdit) err
 // --- files ---
 
 type FileInfo struct {
-	ObjectId string `json:"objectId"`
-	FileId   string `json:"fileId"`
-	Name     string `json:"name"`
-	Size     int64  `json:"size"`
+	ObjectId  string `json:"objectId"`
+	FileId    string `json:"fileId"`
+	Name      string `json:"name"`
+	VariantOf string `json:"variantOf,omitempty"`
+	Size      int64  `json:"size"`
 }
 
 func (c *Client) FileList(space string) ([]FileInfo, error) {

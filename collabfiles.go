@@ -137,7 +137,9 @@ func collabFileCmd(c *Client, st *State, verb string, args []string) error {
 	}
 	if verb == "files" {
 		for _, f := range files {
-			fmt.Println(fileLabel(f))
+			if f.VariantOf == "" {
+				fmt.Println(fileLabel(f))
+			}
 		}
 		return nil
 	}
@@ -160,7 +162,7 @@ func resolveCollabFile(files []FileInfo, ref string) (FileInfo, error) {
 		if f.FileId == ref {
 			return f, nil
 		}
-		if f.Name == ref {
+		if f.VariantOf == "" && f.Name == ref {
 			match = f
 			ids = append(ids, oneLine(plainText(f.FileId)))
 		}

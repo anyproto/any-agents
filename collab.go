@@ -399,7 +399,7 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 		// The body already states the request. A file-only first message
 		// shows native cards without indexing another copy of that text.
 		if err := sendCollab(c, st, sp, id, "", files); err != nil {
-			fatal(fmt.Errorf("created %s, check files before retrying with collab say: %w", globalLink(sp.Id, id), err))
+			fatal(fmt.Errorf("created %s\n%w\nCheck collab show and collab files before retrying with collab say.", globalLink(sp.Id, id), err))
 		}
 	}
 	if get("announce") == "true" {
@@ -657,6 +657,9 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 // (or after a send that failed once the server took it) knows it.
 func collabSay(c *Client, st *State, sp *Space, id, text string, files attachments) error {
 	if err := sendCollab(c, st, sp, id, text, files); err != nil {
+		if len(files) > 0 {
+			return fmt.Errorf("%w\nCheck collab show and collab files on %s before retrying.", err, globalLink(sp.Id, id))
+		}
 		return err
 	}
 	fmt.Printf("%s  sent\n", globalLink(sp.Id, id))
@@ -680,14 +683,14 @@ func sendCollab(c *Client, st *State, sp *Space, id, text string, files attachme
 	}
 	cards, err := files.upload(c, sp, id)
 	if err != nil {
-		return fmt.Errorf("%d uploads confirmed on %s, message not sent. Check collab files before retrying: %w", len(cards), globalLink(sp.Id, id), err)
+		return fmt.Errorf("message not sent (file %d of %d): %w", len(cards)+1, len(files), err)
 	}
 	key := postKey(text, attachmentMap(cards))
 	recordPosted(id, sid, key, strconv.FormatInt(time.Now().Unix(), 10))
 	res, err := c.ChatSend(sp.Id, id, text, agentEnvelope(c, st, sp, collabAnimal(c, st, sp, id)), cards...)
 	if err != nil {
 		if len(cards) > 0 {
-			return fmt.Errorf("uploaded %d files to %s, check collab show and collab files before retrying: %w", len(cards), globalLink(sp.Id, id), err)
+			return fmt.Errorf("files uploaded, chat post unconfirmed: %w", err)
 		}
 		return err
 	}
@@ -1202,6 +1205,8 @@ func collabDigest(c *Client, st *State, sessionId string) string {
 					item += " (done when: " + trunc(dod, 160) + ")"
 				}
 				forMe = append(forMe, item)
+				// The request already points to show, which includes the opening files.
+				continue
 			}
 			if status == "request" && !mine && len(requests) < 5 {
 				requests = append(requests, fmt.Sprintf("%q %s", nameOf(r), globalLink(sp.Id, id)))

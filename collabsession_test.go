@@ -420,6 +420,51 @@ func chatMsg(id, ver, text string) map[string]any {
 		"_ver": map[string]any{"id": ver, "modifiedAt": ver}, "createdAt": float64(time.Now().Unix())}
 }
 
+// A file-only opening post should not advertise the same request twice.
+func TestCollabDigestAssignedFiles(t *testing.T) {
+	st := privateState()
+	sp := st.space("team")
+	sp.SetupVersion = setupVersion
+	sp.Usecases["collections"] = true
+	for _, name := range bundleNames {
+		sp.bundle(name).RootId = "t" + name
+	}
+	sp.bundle("collab").Props["requester"] = "by"
+	var rows []map[string]any
+	for _, id := range []string{"a", "b", "c", "d", "e", "overflow", "joined"} {
+		status := "request"
+		if id == "joined" {
+			status = "in_progress"
+		}
+		rows = append(rows, map[string]any{
+			"id": id, "any": map[string]any{"name": id},
+			"tcollab": map[string]any{"by": []string{"any://u/other"}, "c-assignees": []string{st.me()}, "c-status": []string{status}},
+		})
+	}
+	msg := chatMsg("m1", "v1", "")
+	msg["creator"] = "other"
+	msg["attachments"] = attachmentMap([]map[string]any{{"type": "file", "link": fileLink(sp.Id, "f")}})
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/spaces/team/objects/query":
+			_ = json.NewEncoder(w).Encode(map[string]any{"records": rows})
+		case "/v1/spaces/team/query":
+			_ = json.NewEncoder(w).Encode(map[string]any{"records": []any{msg}})
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	})
+	out := collabDigest(c, st, "reader")
+	if strings.Count(out, globalLink(sp.Id, "a")) != 1 || !strings.Contains(out, "5 help request(s) addressed to you") {
+		t.Fatalf("expected each assigned request once, got %q", out)
+	}
+	for _, id := range []string{"overflow", "joined"} {
+		if !strings.Contains(out, "+1 "+globalLink(sp.Id, id)) {
+			t.Errorf("missing unread notice for %s in %q", id, out)
+		}
+	}
+}
+
 // Two sessions of one member in one collab: each one's wait wakes on the
 // other's message and skips its own.
 func TestWaitWakesOnSiblingSession(t *testing.T) {

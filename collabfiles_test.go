@@ -166,6 +166,46 @@ func TestResolveCollabFile(t *testing.T) {
 	}
 }
 
+func TestCollabFileVariants(t *testing.T) {
+	st := privateState()
+	st.space("team").SetupVersion = setupVersion
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/spaces/team/objects/c":
+			fmt.Fprint(w, `{"record":{"any":{"type":"tcollab"}}}`)
+		case "/v1/spaces/team/files":
+			fmt.Fprint(w, `{"files":[
+				{"objectId":"c","fileId":"thumb","name":"screen.png","variantOf":"original","size":1},
+				{"objectId":"c","fileId":"original","name":"screen.png","size":3}
+			]}`)
+		case "/v1/spaces/team/files/original/content":
+			fmt.Fprint(w, "abc")
+		case "/v1/spaces/team/files/thumb/content":
+			fmt.Fprint(w, "a")
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	})
+	const link = "any://o/team/c"
+	out := capture(t, &os.Stdout, func() {
+		if err := collabFileCmd(c, st, "files", []string{link}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if strings.Contains(out, "thumb") || !strings.Contains(out, "original") {
+		t.Fatalf("want only the original in %q", out)
+	}
+	for ref, want := range map[string]string{"screen.png": "abc", "thumb": "a"} {
+		path := filepath.Join(t.TempDir(), "out")
+		if err := collabFileCmd(c, st, "get", []string{link, ref, "-o", path}); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != want {
+			t.Fatalf("get %s = %q, %v", ref, b, err)
+		}
+	}
+}
+
 func TestCollabFileDownload(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/spaces/s/files/pending/content" {
@@ -312,6 +352,10 @@ func TestCollabAttachmentVote(t *testing.T) {
 			if fail {
 				if err == nil || !uploaded || posted || vote != "" {
 					t.Fatalf("partial upload: %v, posted=%v vote=%s", err, posted, vote)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "file 2 of 2") || strings.Count(msg, globalLink(sp.Id, "c")) != 1 || strings.Count(msg, "collab files") != 1 {
+					t.Fatalf("expected one recovery hint with the failed file position, got %q", msg)
 				}
 			} else if err != nil || !posted || !strings.Contains(vote, `"votes":["any://u/me"]`) || strings.Contains(vote, "c-status") {
 				t.Fatalf("needed a vote without closing: %v, posted=%v vote=%s", err, posted, vote)

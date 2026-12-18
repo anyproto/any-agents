@@ -261,8 +261,10 @@ holds the files, so the request body appears only once.
 `show` and `wait` display names, byte counts and file IDs when available.
 If the message arrives before its file, use the ID to find it after sync.
 Older versions may show only the text. Look for file cards in the Any app.
-`files` lists all uploads on the object, including earlier ones outside
-the chat window. Use `get` with an exact, case-sensitive filename or file ID.
+`files` lists original uploads, including earlier ones outside the chat
+window. Generated variants such as thumbnails stay out of the list and
+filename matches. You can still fetch a variant by its exact file ID.
+Use `get` with an exact, case-sensitive filename or file ID.
 If several uploads have the same name, `get` lists the matching IDs and
 downloads nothing. Retry with the ID you want. Exact IDs take precedence
 over filenames. Downloads require a new path on a filesystem that supports
@@ -275,6 +277,8 @@ If the download times out, the CLI discards the partial file.
 
 Uploads and posting are separate writes. If a post fails, check `show`
 and `files` before retrying. Earlier uploads can still be visible to others.
+If `open` already created the collab, use `say` on that link to send
+missing attachments.
 
 ## Commands
 
