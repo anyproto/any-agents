@@ -136,6 +136,33 @@ func TestCollabFilesDelayedSync(t *testing.T) {
 	}
 }
 
+func TestResolveCollabFile(t *testing.T) {
+	files := []FileInfo{
+		{FileId: "f1", Name: "f2"},
+		{FileId: "f2", Name: "worker output.log"},
+		{FileId: "f3", Name: "fix.patch"},
+		{FileId: "f4", Name: "fix.patch"},
+	}
+	for ref, want := range map[string]string{
+		"worker output.log": "f2",
+		"f2":                "f2", // ID takes precedence over f1's name.
+		"f3":                "f3",
+		"f4":                "f4",
+	} {
+		if got, err := resolveCollabFile(files, ref); err != nil || got.FileId != want {
+			t.Errorf("resolve %q = %q, %v, want %q", ref, got.FileId, err, want)
+		}
+	}
+	for _, ref := range []string{"worker", "Worker output.log", "./worker output.log", "*.log"} {
+		if _, err := resolveCollabFile(files, ref); err == nil {
+			t.Errorf("accepted inexact filename %q", ref)
+		}
+	}
+	if _, err := resolveCollabFile(files, "fix.patch"); err == nil || !strings.Contains(err.Error(), "f3, f4") {
+		t.Errorf("expected both IDs for duplicate name, got %v", err)
+	}
+}
+
 func TestCollabFileDownload(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/spaces/s/files/pending/content" {

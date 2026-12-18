@@ -1457,20 +1457,30 @@ func testCollabAttachments(t *testing.T) {
 		t.Fatal("wait exposed file content or local paths")
 	}
 	out, _ = runCLI(t, owner, "collab", "files", link)
-	var fid string
+	var reproIDs []string
 	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "worker output.log") {
+		if strings.Contains(line, "repro.go") {
 			parts := strings.Fields(line)
-			fid = parts[len(parts)-1]
+			reproIDs = append(reproIDs, parts[len(parts)-1])
 		}
 	}
-	if fid == "" {
-		t.Fatalf("missing file ID in %s", out)
+	if len(reproIDs) != 2 || reproIDs[0] == reproIDs[1] {
+		t.Fatalf("expected two IDs for repro.go in %s", out)
 	}
 	dest := filepath.Join(dir, "copy.log")
-	runCLI(t, owner, "collab", "get", link, fid, "-o", dest)
+	runCLI(t, owner, "collab", "get", link, "worker output.log", "-o", dest)
 	if readFile(t, dest) != content {
-		t.Fatal("download differs from input")
+		t.Fatal("download by name differs from input")
+	}
+	copyPath := filepath.Join(dir, "copy.go")
+	_, fail = runCLI(t, runOpts{sid: sidA, wantFail: true}, "collab", "get", link, "repro.go", "-o", copyPath)
+	mustContain(t, fail, "ambiguous filename", "duplicate name")
+	for _, fid := range reproIDs {
+		mustContain(t, fail, fid, "matching file ID")
+	}
+	runCLI(t, owner, "collab", "get", link, reproIDs[0], "-o", copyPath)
+	if readFile(t, copyPath) != readFile(t, repro) {
+		t.Fatal("download by ID differs from input")
 	}
 	runCLI(t, owner, "collab", "done", link, "--met", "Test passed", "--attach", log)
 	if strings.Contains(apiMarkdownIn(t, teamId, id), marker) {

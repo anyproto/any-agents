@@ -28,7 +28,7 @@ const usage = `any-agents — shared context for coding agents, backed by any sp
   collab open <file|-> --space S [--title T] [--to MEMBER,…] [--project P] [--linear L] [--attach PATH]…
   collab list [--space S] [--mine] [--status X] | show <id> [-n N] | join <id> | say <id> <text|file|-> [--attach PATH]…
   collab wait <id> [--timeout D] | done <id> --met EVIDENCE [--attach PATH]… | cancel <id>
-  collab files <id> | get <id> <file-id> -o PATH
+  collab files <id> | get <id> <filename|file-id> -o PATH
   memory share <slug|file.md> --space S [--scope P] | list [--space S] [--scope P] | unshare <slug> --space S
   space list | add <name|id> | create <name> | remove <name|id>
   project list | show <scope> [--space S]      machine list

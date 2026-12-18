@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -109,8 +109,8 @@ func collabFileCmd(c *Client, st *State, verb string, args []string) error {
 	if verb == "files" && len(pos) != 1 {
 		return fmt.Errorf("usage: collab files <collab>")
 	}
-	if verb == "get" && (len(pos) != 2 || output == "" || output == "-") {
-		return fmt.Errorf("usage: collab get <collab> <file-id> -o <new path>")
+	if verb == "get" && (len(pos) != 2 || pos[1] == "" || output == "" || output == "-") {
+		return fmt.Errorf("usage: collab get <collab> <filename|file-id> -o <new path>")
 	}
 	sp, id, err := resolveCollab(c, st, pos[0], fs.Lookup("space").Value.String(), false)
 	if err != nil {
@@ -133,12 +133,35 @@ func collabFileCmd(c *Client, st *State, verb string, args []string) error {
 		}
 		return nil
 	}
+	f, err := resolveCollabFile(files, pos[1])
+	if err != nil {
+		return err
+	}
+	return saveCollabFile(c, sp.Id, f, output)
+}
+
+// An exact ID stays usable even if someone uploads a file named after it.
+func resolveCollabFile(files []FileInfo, ref string) (FileInfo, error) {
+	var match FileInfo
+	var ids []string
 	for _, f := range files {
-		if f.FileId == pos[1] {
-			return saveCollabFile(c, sp.Id, f, output)
+		if f.FileId == ref {
+			return f, nil
+		}
+		if f.Name == ref {
+			match = f
+			ids = append(ids, oneLine(plainText(f.FileId)))
 		}
 	}
-	return fmt.Errorf("no such file on this collab yet (check collab files after sync)")
+	switch len(ids) {
+	case 0:
+		return FileInfo{}, fmt.Errorf("no file %q on this collab yet (check collab files after sync)", ref)
+	case 1:
+		return match, nil
+	default:
+		slices.Sort(ids)
+		return FileInfo{}, fmt.Errorf("ambiguous filename %q, use a file ID from collab files (%s)", ref, strings.Join(ids, ", "))
+	}
 }
 
 // Publish only complete downloads. Link installs the file without
@@ -209,7 +232,7 @@ func fileCards(m map[string]any) []string {
 			keys = append(keys, k)
 		}
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	var links []string
 	for _, k := range keys {
 		links = append(links, atts[k].(map[string]any)["link"].(string))

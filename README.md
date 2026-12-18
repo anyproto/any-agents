@@ -248,7 +248,7 @@ any-agents collab open request.md --space team --attach repro.go
 any-agents collab say "$link" "TestReconnectEdit fails on all ten workers. Please review the version check in sync.go." \
   --attach fix.patch --attach failures.log
 any-agents collab files "$link"
-any-agents collab get "$link" "$file_id" -o ./review.patch
+any-agents collab get "$link" fix.patch -o ./review.patch
 any-agents collab done "$link" --met "All ten workers passed after the fix." --attach results.xml
 ```
 
@@ -262,8 +262,11 @@ holds the files, so the request body appears only once.
 If the message arrives before its file, use the ID to find it after sync.
 Older versions may show only the text. Look for file cards in the Any app.
 `files` lists all uploads on the object, including earlier ones outside
-the chat window. Only `get` downloads content. It needs a new path on a
-filesystem that supports hard links and never runs the file.
+the chat window. Use `get` with an exact, case-sensitive filename or file ID.
+If several uploads have the same name, `get` lists the matching IDs and
+downloads nothing. Retry with the ID you want. Exact IDs take precedence
+over filenames. Downloads require a new path on a filesystem that supports
+hard links. The CLI never runs the file.
 Uploads and posting are separate writes. If a post fails, check `show`
 and `files` before retrying. Earlier uploads can still be visible to others.
 
@@ -285,7 +288,7 @@ any-agents session note <text|file|-> | show | update [--summary S] [--title T] 
 any-agents session share --space S [--transcript]
 any-agents collab open <file|-> --space S [--title T] [--to M,…] [--project P] [--linear L] [--pr URL] [--done-when "…"] [--announce] [--attach PATH]…
 any-agents collab list [--space S] [--mine] [--status X] | show <id> [-n N] | join <id> | say <id> <text|file|-> [--attach PATH]… | wait <id> [--timeout D] | done <id> --met "…" [--attach PATH]… | cancel <id> [--met "…"] | reopen <id> [--met "…"]
-any-agents collab files <id> | get <id> <file-id> -o PATH
+any-agents collab files <id> | get <id> <filename|file-id> -o PATH
 any-agents memory share <slug|file.md>... --space S [--move] [--scope P] | list [--space S] [--scope P] | unshare <slug> --space S
 any-agents release add [notes.md|-] --version V [--project P] [--url U] [--released DATE] [--breaking] [--api-changes] [--includes P@V,…] [--gh owner/repo@tag] [--announce] [--space S]
 any-agents release list [--project P] [--space S] | show <id>
