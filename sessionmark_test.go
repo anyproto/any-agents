@@ -250,7 +250,7 @@ func TestTerminalId(t *testing.T) {
 }
 
 // The prompt hook writes the terminal once per change, and nothing for a
-// session outside a terminal it knows.
+// session outside a terminal it knows: the terminal recorded stays.
 func TestSyncSessionTerminal(t *testing.T) {
 	srv := &sessionServer{row: map[string]any{}}
 	c := srv.client(t)
@@ -277,15 +277,17 @@ func TestSyncSessionTerminal(t *testing.T) {
 	if srv.row["p-terminal"] != "herdr:t7" {
 		t.Fatalf("after a move: %v", srv.row)
 	}
+	// a hook that names no terminal (Codex's app-server daemon runs the
+	// hooks of a thread whose TUI is still in t7) keeps it
 	inHerdr(t, "")
 	sync()
 	sync()
-	if v, ok := srv.row["p-terminal"]; !ok || v != nil || len(srv.writes) != 3 {
-		t.Fatalf("left the terminal: row %v, writes %v", srv.row, srv.writes)
+	if srv.row["p-terminal"] != "herdr:t7" || len(srv.writes) != 2 || lastTerminal("s1") != "herdr:t7" {
+		t.Fatalf("no terminal named: row %v, writes %v, recorded %q", srv.row, srv.writes, lastTerminal("s1"))
 	}
 	// another session has its own record
 	inHerdr(t, "t7")
-	if err := syncSessionTerminal(c, st, "s2"); err != nil || len(srv.writes) != 4 {
+	if err := syncSessionTerminal(c, st, "s2"); err != nil || len(srv.writes) != 3 {
 		t.Fatalf("s2: %v, writes %v", err, srv.writes)
 	}
 	// a failed write is retried
@@ -471,12 +473,16 @@ func TestSessionStartWritesTerminalOnResume(t *testing.T) {
 	if err := syncSessionTerminal(c, st, "s1"); err != nil || len(srv.writes) != before {
 		t.Fatalf("prompt after resume: %v, writes %v", err, srv.writes[before:])
 	}
-	// resumed outside a terminal: the terminal is cleared
+	// resumed where no terminal is named (Codex's app-server daemon): the
+	// terminal it had stays, on the page and in the record
 	inHerdr(t, "")
 	if _, err := sessionStart(c, st, &claudeTool{}, "s1", t.TempDir(), "resume"); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := srv.row["p-terminal"]; !ok || v != nil || lastTerminal("s1") != "" {
-		t.Fatalf("resume outside a terminal: row %v, recorded %q", srv.row, lastTerminal("s1"))
+	if srv.row["p-terminal"] != "herdr:t3" || lastTerminal("s1") != "herdr:t3" {
+		t.Fatalf("resume naming no terminal: row %v, recorded %q", srv.row, lastTerminal("s1"))
+	}
+	if srv.written(`"p-terminal":null`) != 0 {
+		t.Fatalf("the terminal was cleared: %v", srv.writes)
 	}
 }
