@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
+import { parseState, decodeCollab, decodeSession, inbox, collabMatches, waitingFor, prLabel, prRepo, changes, parseLink, decisionPatch, decisionText, thread, reactionsOf, seenBy, agentLabel, isLong, foldCode, pinFor, CHAT_PAD, CHAT_GAP, PIN_H, PIN_TOP, authorColors, hueOf, AUTHOR_HUES, closeColors, authorPalette, bodyHeight, SPLIT_MIN, topOf, anchorFor, closeTab, markClosed, CLOSED_PER_TAB, runningJoiners, TURN_MS, lastMessage, turnSince, nextTurn } from "./model.js";
 
 const SP = {
   id: "sp1",
@@ -565,4 +565,23 @@ test("nextTurn: the soonest time a message of someone else turns 30 minutes old"
   assert.equal(nextTurn([], ME, now), null);
   assert.equal(nextTurn([at(40), at(5, ME), null], ME, now), null); // already past, or mine
   assert.equal(nextTurn([at(10), at(20), at(5, ME)].values(), ME, now), now + 10 * 60000);
+});
+
+test("runningJoiners: agents any-agents knows, this tab's first, then the most recently active", () => {
+  const agents = [
+    { address: "t1", pane: "p1", app: "claude-code", space_name: "web", tab_name: "1", tab: "A", status: "idle", seq: 5 },
+    { address: "t2", pane: "p2", app: "codex", space_name: "api", tab_name: "2", tab: "B", status: "working", seq: 9 },
+    { address: "t3", pane: "p3", app: "pi", tab: "B", seq: 20 }, // not one any-agents knows
+    { address: "mac/t4", pane: "p4", app: "claude-code", space_name: "srv", tab_name: "x", tab: "mac/C", status: "done", seq: 30 },
+    { address: "t5", pane: "p5", app: "antigravity", tab: "B", seq: 1 },
+  ];
+  const panes = [{ pane: "p2", cwd: "/w/api" }, { pane: "p1", cwd: "/w/web" }];
+  const r = runningJoiners(agents, panes, "B");
+  assert.deepEqual(r.map((x) => x.address), ["t2", "t5", "mac/t4", "t1"]);
+  assert.deepEqual(r[0], { address: "t2", pane: "p2", label: "Codex", place: "api / 2", folder: "/w/api", here: true, status: "working", seq: 9 });
+  assert.equal(r[1].label, "Antigravity");
+  assert.equal(r[3].folder, "/w/web");
+  // a machine-qualified tab is the same tab
+  assert.equal(runningJoiners(agents, panes, "C")[0].address, "mac/t4");
+  assert.deepEqual(runningJoiners(null, null, "B"), []);
 });

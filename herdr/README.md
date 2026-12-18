@@ -24,7 +24,10 @@ goes through an agent.
   sidebar or in All collabs (or linked from a chat), opens in a dialog over
   the window, with the same request, chat and buttons. Its **Put in pane**
   button (next to ×) moves it into the collab pane of the tab under the
-  dialog; Esc closes it.
+  dialog, where an eye on its name says none of that tab's agents works on
+  it; Esc closes it. A dialog, and a collab with no messages yet, opens with
+  its request shown; elsewhere **Hide request** is remembered for every
+  pane.
 - **Long chats:** long messages and long code blocks fold behind **Show
   more**, the header of the message you are reading stays pinned at the top
   (⌃ ⌄ move between messages), and each account has its own color, yours
@@ -32,6 +35,10 @@ goes through an agent.
 - **Resume:** when the sessions on this computer that worked on a collab
   have ended, its pane offers to resume the newest one (Claude Code or
   Codex).
+- **Join:** **Join…** picks who takes part: a new agent in a folder for
+  the collab's repo, or an agent already running (this tab's first), which
+  herdr asks to join by typing the request into it once you have no draft
+  there.
 
 ## Install
 

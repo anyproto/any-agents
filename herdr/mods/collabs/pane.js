@@ -86,6 +86,8 @@ export class Pane {
     const closed = dialog ? [] : closedIn(props()?.tab);
     this.links = opened.filter((l) => !closed.includes(l));
     this.at = 0;
+    this.attached = new Set(); // links this tab's agents took part in while the pane was open
+    this.bodyOpen = new Map(); // link → whether its request shows, where it has a choice of its own (requestShown)
     this.hoverPick = -1; // the picker entry under the pointer
     this.live = new Live();
     this.rows = new Map();
@@ -182,8 +184,18 @@ export class Pane {
     const closed = closedIn(tab);
     for (const [t, links] of Object.entries(shared(TABS_KEY) ?? {})) {
       if (!sameTab(t, tab)) continue;
-      for (const l of links) if (parseLink(l) && !this.links.includes(l) && !closed.includes(l)) this.links.push(l);
+      for (const l of links) {
+        if (!parseLink(l)) continue;
+        this.attached.add(l);
+        if (!this.links.includes(l) && !closed.includes(l)) this.links.push(l);
+      }
     }
+  }
+
+  // A collab in the picker that none of this tab's agents took part in
+  // (put here from a dialog): its entry has an eye.
+  viewed(l) {
+    return !this.dialog && !this.attached.has(l);
   }
 
   // The herdr tab this pane is in.
@@ -304,6 +316,7 @@ export class Pane {
     );
     this.subs.push(
       this.live.follow(cx, `chat:${t.id}`, `/spaces/${sp.id}/query/subscribe`, chatQuery(t.id), this.messages, (cx, event) => {
+        if (event === "snapshot") this.chatOpened(globalLink(t.space, t.id));
         if (event === "snapshot" && window()?.active) this.markRead(cx);
         this.chatChanged(cx);
         cx.notify();
@@ -318,6 +331,27 @@ export class Pane {
         ),
       );
     }
+  }
+
+  // Whether a collab's request shows. In a dialog, and for a collab whose
+  // chat was empty when it opened, it starts shown and Hide request there
+  // is that collab's own choice (bodyOpen); elsewhere the remembered switch
+  // (CHAT_ONLY_KEY) decides, for every pane.
+  requestShown(link) {
+    const own = this.bodyOpen.get(link);
+    if (own !== undefined) return own;
+    return this.dialog || !shared(CHAT_ONLY_KEY);
+  }
+
+  toggleRequest(link) {
+    if (this.dialog || this.bodyOpen.has(link)) this.bodyOpen.set(link, !this.requestShown(link));
+    else setShared(CHAT_ONLY_KEY, !shared(CHAT_ONLY_KEY));
+  }
+
+  // The chat's first answer: an empty one shows the request, and keeps it
+  // shown when messages come (until Hide request).
+  chatOpened(link) {
+    if (this.messages.size === 0 && !this.bodyOpen.has(link)) this.bodyOpen.set(link, true);
   }
 
   // Which of my sessions on this collab can be resumed here. Session pages
@@ -674,10 +708,11 @@ export class Pane {
     }
     const msgs = thread(this.messages.values());
     const pinned = this.pin ? msgs[this.pin.index] : null;
-    const withBody = Boolean(this.body) && !shared(CHAT_ONLY_KEY);
+    const withBody = Boolean(this.body) && this.requestShown(c.link);
     this.bodyShown = bodyHeight(this.bodyNat, this.split, this.space, msgs.length > 0);
     return root
-      .when(this.links.length > 1, (el) => el.child(this.renderPicker(t)))
+      // The row of names: for several collabs, or one with an eye.
+      .when(this.links.length > 1 || this.links.some((l) => this.viewed(l)), (el) => el.child(this.renderPicker(t)))
       .child(this.renderHead(t, c))
       .child(
         // The request above, the chat below, each scrolling on its own; the
@@ -736,9 +771,11 @@ export class Pane {
   }
 
   // One collab of the picker: a click shows it, its × (on the shown one and
-  // under the pointer) or a middle click closes it.
+  // under the pointer) or a middle click closes it. One none of this tab's
+  // agents took part in has an eye.
   renderPick(t, l, i) {
     const on = i === this.at;
+    const viewed = this.viewed(l);
     return h_flex()
       .id(`pick-${i}`)
       .flex_none()
@@ -765,7 +802,8 @@ export class Pane {
         this.open(cx);
       })
       .on_mouse_up("middle", (_e, cx) => this.closePick(i, cx))
-      .tooltip(this.names.get(l) ?? l)
+      .tooltip(viewed ? `${this.names.get(l) ?? l}\nNot attached to this tab's agents: put here to read.` : this.names.get(l) ?? l)
+      .when(viewed, (el) => el.child(svg("mods/collabs/eye.svg").size(12).flex_none().mr(2).text_color(on ? t.muted : t.dim)))
       .child(div().min_w(0).truncate().child(this.names.get(l) ?? "…"))
       .child(
         h_flex()
@@ -854,8 +892,11 @@ export class Pane {
                 .text_color(t.muted)
                 .cursor_pointer()
                 .hover((s) => s.text_color(t.foreground))
-                .on_click(() => setShared(CHAT_ONLY_KEY, !shared(CHAT_ONLY_KEY)))
-                .child(shared(CHAT_ONLY_KEY) ? "Show request" : "Hide request"),
+                .on_click((_e, cx) => {
+                  this.toggleRequest(c.link);
+                  cx.notify();
+                })
+                .child(this.requestShown(c.link) ? "Hide request" : "Show request"),
             ),
           ),
       );

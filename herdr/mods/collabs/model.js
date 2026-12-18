@@ -471,6 +471,30 @@ export function shortTitle(name, max = 32) {
 // skill already tell every session how collabs work and what needs its user.
 export const joinMessage = (c) => `Join collab ${c.link}`;
 
+// The running agents the Join dialog offers (the tools any-agents knows,
+// by what they report to herdr), those in `tab` (the one under the dialog)
+// first, then the others, most recently active first.
+// agents: herdr's agents(); panes: herdr's panes() (for their folders).
+const JOIN_APPS = { "claude-code": "Claude", codex: "Codex", antigravity: "Antigravity" };
+export function runningJoiners(agents, panes, tab) {
+  const out = [];
+  for (const a of agents ?? []) {
+    const label = JOIN_APPS[a?.app];
+    if (!label || !a.address) continue;
+    out.push({
+      address: a.address,
+      pane: a.pane,
+      label,
+      place: [a.space_name, a.tab_name].filter(Boolean).join(" / "),
+      folder: (panes ?? []).find((p) => p.pane === a.pane)?.cwd ?? "",
+      here: sameTab(a.tab, tab),
+      status: a.status ?? "",
+      seq: a.seq ?? 0,
+    });
+  }
+  return out.sort((x, y) => Number(y.here) - Number(x.here) || y.seq - x.seq);
+}
+
 // A folder name for a collab without a repo.
 export function scratchName(c) {
   const base = shortTitle(c.name, 40)

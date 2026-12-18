@@ -7,11 +7,15 @@
 // picked last time. Always also "Choose folder…" and "No repo". Enter takes
 // the selected one. The agent starts with a first message that tells it to
 // join, and the collab pane opens next to it.
+//
+// Below them, the agents already running (this tab's first): Enter sends
+// the selected one that same message (`hc send`, which waits while you have
+// a draft in it), and goes to it.
 
 import * as fs from "fs/promises";
 import { div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { props, theme, checking, exec, spaces, panes, closeOverlay, knownAgents, pickFolder, home, shared, setShared, settings } from "herdr";
+import { props, theme, checking, exec, hc, spaces, panes, agents, focused, run, closeOverlay, knownAgents, pickFolder, home, shared, setShared, settings } from "herdr";
 import { Live } from "./live.js";
 import {
   decodeCollab,
@@ -21,6 +25,7 @@ import {
   repoNameFromUrl,
   shortTitle,
   joinMessage,
+  runningJoiners,
   scratchName,
   tilde,
   joinAgents,
@@ -118,9 +123,11 @@ export class Join {
     this.modelOpen = false;
     this.modelAt = 0;
     this.modelScroll = ScrollHandle.new();
+    this.listScroll = ScrollHandle.new();
     this.status = "Looking for folders…";
     this.busy = false;
     this.collab = null;
+    this.tab = focused()?.tab ?? null; // the tab under the dialog
     this.handle = cx.focus_handle();
     if (checking() || !parseLink(this.link)) return;
     this.handle.focus();
@@ -308,6 +315,16 @@ export class Join {
     }
     items.push({ kind: "pick", label: "Choose folder…", detail: "", why: "" });
     items.push({ kind: "scratch", label: "No repo", detail: tilde(`${home()}/.any-agents/collabs/${scratchName(c)}`, home()), why: "a scratch folder" });
+    // The agents already running, after the folders for a new one.
+    const running = runningJoiners(agents(), panes(), this.tab);
+    if (running.length) {
+      items.unshift({ kind: "header", label: "New agent in", disabled: true });
+      items.push({ kind: "header", label: "Running agents", disabled: true });
+      for (const r of running) {
+        const detail = [r.place, r.folder ? tilde(r.folder, home()) : ""].filter(Boolean).join(" · ");
+        items.push({ kind: "agent", address: r.address, pane: r.pane, label: r.label, detail, why: r.here ? "this tab" : r.status });
+      }
+    }
     this.items = items;
   }
 
@@ -346,13 +363,21 @@ export class Join {
     }
     if (e.key === "down" || e.key === "up") {
       this.move(e.key === "down" ? 1 : -1);
+      this.reveal();
       cx.notify();
     } else if (e.key === "enter") this.start(cx);
+  }
+
+  // Scrolls the list to the selected row, with its group's title when it is
+  // the group's first row.
+  reveal() {
+    this.listScroll.scroll_to_item(this.items[this.at - 1]?.kind === "header" ? this.at - 1 : this.at);
   }
 
   start(cx) {
     const item = this.items[this.at];
     const c = this.collab;
+    if (item?.kind === "agent" && !item.disabled && c && !this.busy) return this.ask(cx, item);
     if (!item || item.disabled || !c || !this.agent || this.busy) return;
     this.busy = true;
     this.modelOpen = false;
@@ -384,6 +409,31 @@ export class Join {
         if (o) closeOverlay(o);
       } catch (e) {
         this.status = `Could not start: ${e?.message ?? e}`;
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // Asks a running agent to join: herdr-core types the join message into it
+  // and presses Enter (`hc send` waits while a person has a draft there and
+  // refuses while it waits on a dialog of its own). Then the dialogs close
+  // and its pane is focused; the collab pane comes beside it once its
+  // session names the collab.
+  ask(cx, item) {
+    this.busy = true;
+    this.status = `Asking ${item.label} to join…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["send", item.address, joinMessage(this.collab)]);
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || `hc send exited with ${r.code}`).trim().split("\n")[0]);
+        for (const id of props()?.closeAfter ?? []) closeOverlay(id);
+        if (item.pane) run("pane.focus", { pane: item.pane });
+        const o = props()?.overlay;
+        if (o) closeOverlay(o);
+      } catch (e) {
+        this.status = `Could not ask ${item.label}: ${e?.message ?? e}`;
         this.busy = false;
         cx.notify();
       }
@@ -423,6 +473,9 @@ export class Join {
   render() {
     const t = theme();
     const c = this.collab;
+    const asking = this.items[this.at]?.kind === "agent";
+    // A group's title: "New agent in", "Running agents".
+    const header = (item, i) => div().id(`join-${i}`).px(12).pt(i ? 10 : 2).pb(2).text_size(11).font_medium().text_color(t.dim).child(item.label);
     const row = (item, i) =>
       h_flex()
         .id(`join-${i}`)
@@ -497,7 +550,7 @@ export class Join {
           .child(div().text_size(15).font_semibold().child(c ? `Join "${c.name}"` : "Join"))
           .child(div().text_size(12).text_color(t.muted).child(c ? [c.spaceName, c.pr].filter(Boolean).join(" · ") : "")),
       )
-      .child(v_flex().id("join-list").flex_1().overflow_y_scrollbar().p(6).gap(2).children(this.items.map(row)))
+      .child(v_flex().id("join-list").flex_1().overflow_y_scrollbar().track_scroll(this.listScroll).p(6).gap(2).children(this.items.map((item, i) => (item.kind === "header" ? header(item, i) : row(item, i)))))
       .child(
         v_flex()
           .flex_none()
@@ -510,6 +563,8 @@ export class Join {
             h_flex()
               .gap(8)
               .items_center()
+              // the new agent's tool and model: not for a running agent
+              .when(asking, (el) => el.opacity(0.4))
               .child(div().flex_none().text_size(12).text_color(t.muted).child("Agent"))
               .children(this.agents.map(agentButton))
               .when(Boolean(this.agent), (el) =>
@@ -549,7 +604,7 @@ export class Join {
                   .flex_none()
                   .text_size(11.5)
                   .text_color(t.dim)
-                  .child(this.modelOpen ? "↑↓ model · Enter picks · Esc back" : "↑↓ pick · Enter joins · Esc closes"),
+                  .child(this.modelOpen ? "↑↓ model · Enter picks · Esc back" : asking ? "↑↓ pick · Enter asks it to join · Esc closes" : "↑↓ pick · Enter joins · Esc closes"),
               ),
           ),
       )
