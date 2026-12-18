@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const defaultRequestTimeout = 90 * time.Second
+
 // Client is the thin HTTP layer over the local any server. Every method
 // maps 1:1 onto one route; shapes follow any's docs/03-api.md.
 type Client struct {
@@ -22,7 +24,7 @@ type Client struct {
 }
 
 func NewClient() *Client {
-	return &Client{base: "http://" + resolveAddr(), hc: &http.Client{Timeout: 90 * time.Second}}
+	return &Client{base: "http://" + resolveAddr(), hc: &http.Client{Timeout: defaultRequestTimeout}}
 }
 
 type apiError struct {
@@ -644,55 +646,86 @@ func (c *Client) MarkdownPatch(space, objectId string, edits []MarkdownEdit) err
 // --- files ---
 
 type FileInfo struct {
-	FileId string `json:"fileId"`
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
+	ObjectId  string `json:"objectId"`
+	FileId    string `json:"fileId"`
+	Name      string `json:"name"`
+	VariantOf string `json:"variantOf,omitempty"`
+	Size      int64  `json:"size"`
 }
 
 func (c *Client) FileList(space string) ([]FileInfo, error) {
+	return c.fileList(space, "")
+}
+
+func (c *Client) fileList(space, objectId string) ([]FileInfo, error) {
 	var out struct {
 		Files []FileInfo `json:"files"`
 	}
-	return out.Files, c.do("GET", "/v1/spaces/"+seg(space)+"/files", nil, &out)
+	path := "/v1/spaces/" + seg(space) + "/files"
+	if objectId != "" {
+		path += "?objectId=" + url.QueryEscape(objectId)
+	}
+	err := c.do("GET", path, nil, &out)
+	return out.Files, err
 }
 
 func (c *Client) AttachFile(space, objectId, name string, data []byte) (string, error) {
+	return c.attachReader(space, objectId, name, bytes.NewReader(data))
+}
+
+func (c *Client) attachReader(space, objectId, name string, src io.Reader) (string, error) {
 	req, err := http.NewRequest("POST",
 		c.base+"/v1/spaces/"+seg(space)+"/objects/"+seg(objectId)+"/files?name="+url.QueryEscape(name),
-		bytes.NewReader(data))
+		src)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	if section, ok := src.(*io.SectionReader); ok {
+		req.ContentLength = section.Size()
+	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
 	if resp.StatusCode >= 300 {
 		return "", decodeError(resp.StatusCode, b)
 	}
-	var out struct {
-		FileId string `json:"fileId"`
+	var out FileInfo
+	if err := json.Unmarshal(b, &out); err != nil {
+		return "", err
 	}
-	return out.FileId, json.Unmarshal(b, &out)
+	if out.FileId == "" {
+		return "", fmt.Errorf("upload returned no file id")
+	}
+	return out.FileId, nil
 }
 
 func (c *Client) DownloadFile(space, fileId string) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := c.downloadTo(space, fileId, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (c *Client) downloadTo(space, fileId string, dst io.Writer) error {
 	resp, err := c.hc.Get(c.base + "/v1/spaces/" + seg(space) + "/files/" + seg(fileId) + "/content")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode >= 300 {
-		return nil, decodeError(resp.StatusCode, b)
+		b, _ := io.ReadAll(resp.Body)
+		return decodeError(resp.StatusCode, b)
 	}
-	return b, nil
+	_, err = io.Copy(dst, resp.Body)
+	return err
 }
 
 func (c *Client) DeleteFile(space, fileId string) error {
@@ -714,10 +747,20 @@ type WriteResult struct {
 	RecordIds []string `json:"recordIds"`
 }
 
-// ChatSend posts one message; agent marks it agent-authored so the
-// owner's own devices count it unread.
-// ChatSend posts a message; attachments are {id: {type, link}} entries
-// the clients render as cards under the text.
+// Use the UI's lexicographic attachment order for both pending posts and writes.
+func attachmentMap(attachments []map[string]any) map[string]any {
+	all := make(map[string]any, len(attachments))
+	width := 1
+	if len(attachments) >= 10 {
+		width = 2
+	}
+	for i, a := range attachments {
+		all[fmt.Sprintf("a%0*d", width, i+1)] = a
+	}
+	return all
+}
+
+// ChatSend posts one message with optional attachment cards.
 func (c *Client) ChatSend(space, objectId, text string, agent map[string]any, attachments ...map[string]any) (*WriteResult, error) {
 	var out WriteResult
 	body := map[string]any{"text": text}
@@ -725,11 +768,7 @@ func (c *Client) ChatSend(space, objectId, text string, agent map[string]any, at
 		body["agent"] = agent
 	}
 	if len(attachments) > 0 {
-		all := map[string]any{}
-		for i, a := range attachments {
-			all[fmt.Sprintf("a%d", i+1)] = a
-		}
-		body["attachments"] = all
+		body["attachments"] = attachmentMap(attachments)
 	}
 	return &out, c.do("POST", "/v1/spaces/"+seg(space)+"/objects/"+seg(objectId)+"/chat/messages", body, &out)
 }

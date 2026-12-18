@@ -213,6 +213,7 @@ func TestE2E(t *testing.T) {
 	t.Run("codex_joins_the_existing_install", testCodexInstall)
 	t.Run("antigravity_joins_the_existing_install", testAntigravityInstall)
 	t.Run("collab_space_create_share_and_remove", testCollabSpace)
+	t.Run("collab_attachments", testCollabAttachments)
 	t.Run("collab_space_second_member_joins", testCollabMember)
 	t.Run("collab_read_receipts_per_session", testCollabReceipts)
 	t.Run("shared_memory_move_edit_push_and_mirror", testSharedMemory)
@@ -1429,6 +1430,74 @@ func testSessionLifecycle(t *testing.T) {
 }
 
 // --- 8. a collab space ---
+
+func testCollabAttachments(t *testing.T) {
+	if sp := loadStateT(t, homeA).Spaces[teamId]; sp == nil || !sp.collabOn() {
+		t.Skip("no collab bundle")
+	}
+	dir := t.TempDir()
+	repro, log := filepath.Join(dir, "repro.go"), filepath.Join(dir, "worker output.log")
+	writeFile(t, repro, "package repro\n")
+	const marker = "quarklogmarker"
+	content := strings.Repeat(marker+"\n", 80000)
+	writeFile(t, log, content)
+	owner := runOpts{sid: sidA, stdin: "# Check a failing test\n\nPlease confirm the failure."}
+	out, _ := runCLI(t, owner, "collab", "open", "-", "--space", teamName, "--done-when", "Test passes", "--attach", repro)
+	id := linkId(t, out)
+	link := "any://o/" + teamId + "/" + id
+	out, _ = runCLI(t, owner, "collab", "show", link)
+	mustContain(t, out, "repro.go", "opening attachment")
+	_, fail := runCLI(t, runOpts{sid: sidA, wantFail: true}, "collab", "say", link, repro, "--attach", repro)
+	mustContain(t, fail, "also an attachment", "reject posting file twice")
+	runCLI(t, runOpts{sid: "attachment-sibling"}, "collab", "say", link, "Worker failed", "--attach", log, "--attach", repro)
+	out, _ = runCLI(t, owner, "collab", "wait", link, "--timeout", "5s")
+	mustContain(t, out, "worker output.log", "wait shows attachment")
+	mustContain(t, out, "repro.go", "wait shows second attachment")
+	if strings.Contains(out, marker) || strings.Contains(out, dir) {
+		t.Fatal("wait exposed file content or local paths")
+	}
+	out, _ = runCLI(t, owner, "collab", "files", link)
+	var reproIDs []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "repro.go") {
+			parts := strings.Fields(line)
+			reproIDs = append(reproIDs, parts[len(parts)-1])
+		}
+	}
+	if len(reproIDs) != 2 || reproIDs[0] == reproIDs[1] {
+		t.Fatalf("expected two IDs for repro.go in %s", out)
+	}
+	dest := filepath.Join(dir, "copy.log")
+	runCLI(t, owner, "collab", "get", link, "worker output.log", "-o", dest, "--timeout", "5m")
+	if readFile(t, dest) != content {
+		t.Fatal("download by name differs from input")
+	}
+	copyPath := filepath.Join(dir, "copy.go")
+	_, fail = runCLI(t, runOpts{sid: sidA, wantFail: true}, "collab", "get", link, "repro.go", "-o", copyPath)
+	mustContain(t, fail, "ambiguous filename", "duplicate name")
+	for _, fid := range reproIDs {
+		mustContain(t, fail, fid, "matching file ID")
+	}
+	runCLI(t, owner, "collab", "get", link, reproIDs[0], "-o", copyPath)
+	if readFile(t, copyPath) != readFile(t, repro) {
+		t.Fatal("download by ID differs from input")
+	}
+	runCLI(t, owner, "collab", "done", link, "--met", "Test passed", "--attach", log)
+	if strings.Contains(apiMarkdownIn(t, teamId, id), marker) {
+		t.Fatal("log reached the body")
+	}
+	rows := apiRecordsIn(t, teamId, id, "chat_messages", nil)
+	if len(rows) != 3 {
+		t.Fatalf("got %d chat messages, want 3", len(rows))
+	}
+	for _, row := range rows {
+		text, _ := row["text"].(string)
+		cards, _ := row["attachments"].(map[string]any)
+		if len(cards) == 0 || strings.Contains(text, marker) || strings.Contains(text, "package repro") {
+			t.Fatalf("missing cards or file contents in text for message %v", row["id"])
+		}
+	}
+}
 
 func testCollabSpace(t *testing.T) {
 	out, errOut := runCLI(t, runOpts{sid: sidA}, "space", "create", teamName)

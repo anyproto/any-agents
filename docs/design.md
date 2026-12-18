@@ -144,7 +144,10 @@ Rules for the chat: messages are sent with `agent {name: "<Tool>
 bridge keeps its own record per collab and session of the messages it handed over
 and never touches the account's read state, so the humans' unread badges stay
 intact.
-Chat text stays short; detail goes into the body or a linked doc.
+Keep the request and the decision understandable on their own. Put
+patches, test output and supporting files on the collab with `--attach`.
+Any indexes chat text and editor blocks. Chat file cards create links,
+and the file payload stays outside text and vector search.
 
 Read receipts. In each collab a session has an animal emoji, shown in
 its label. When `collab show`, `wait` or `join` hands messages to the

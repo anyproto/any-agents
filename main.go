@@ -25,9 +25,10 @@ const usage = `any-agents — shared context for coding agents, backed by any sp
   plan add [<taskId>] <file|-> [--status draft|approved] [--replace] | list [--all] | show <id> | approve <id> | done <id>
   session note <text|file|-> | show | update [--summary S] [--title T] [--linear KEYS] | list [--project P] | transcript [-o FILE]   (-s ID)
   session share --space S [--transcript]     copy this session's page into a collab space
-  collab open <file|-> --space S [--title T] [--to MEMBER,…] [--project P] [--linear L]
-  collab list [--space S] [--mine] [--status X] | show <id> [-n N] | join <id> | say <id> <text|file|->
-  collab wait <id> [--timeout D] | done <id> | cancel <id>
+  collab open <file|-> --space S [--title T] [--to MEMBER,…] [--project P] [--linear L] [--attach PATH]…
+  collab list [--space S] [--mine] [--status X] | show <id> [-n N] | join <id> | say <id> <text|file|-> [--attach PATH]…
+  collab wait <id> [--timeout D] | done <id> --met EVIDENCE [--attach PATH]… | cancel <id>
+  collab files <id> | get <id> <filename|file-id> -o PATH [--timeout D]
   memory share <slug|file.md> --space S [--scope P] | list [--space S] [--scope P] | unshare <slug> --space S
   space list | add <name|id> | create <name> | remove <name|id>
   project list | show <scope> [--space S]      machine list

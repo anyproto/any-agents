@@ -114,7 +114,7 @@ func collabSpace(st *State, flag string) *Space {
 
 func cmdCollab(args []string) {
 	if len(args) == 0 {
-		fatal(fmt.Errorf("usage: collab open|list|show|join|say|wait|done|cancel|reopen"))
+		fatal(fmt.Errorf("usage: collab open|list|show|join|say|wait|done|cancel|reopen|files|get"))
 	}
 	c := NewClient()
 	st := mustSetup(c)
@@ -123,6 +123,10 @@ func cmdCollab(args []string) {
 		collabOpenCmd(c, st, args[1:])
 	case "list":
 		collabList(c, st, args[1:])
+	case "files", "get":
+		if err := collabFileCmd(c, st, args[0], args[1:]); err != nil {
+			fatal(err)
+		}
 	case "show":
 		fs, pos := parseArgs("collab show", args[1:], func(fs *flag.FlagSet) {
 			spaceFlag(fs)
@@ -142,13 +146,18 @@ func cmdCollab(args []string) {
 		markEngaged(id)
 		collabShow(c, st, sp, id, atoi(fs.Lookup("n").Value.String()))
 	case "join", "done", "cancel", "reopen", "say", "wait":
+		var files attachments
 		fs, pos := parseArgs("collab "+args[0], args[1:], func(fs *flag.FlagSet) {
+			if args[0] == "say" || args[0] == "done" {
+				files.register(fs)
+			}
 			spaceFlag(fs)
 			fs.Duration("timeout", 90*time.Second, "how long wait blocks for a reply; the default fits a foreground command, use 60m in a background one (exit 2 on timeout: run it again)")
 			fs.Bool("all", false, "wait: return on any message, own ones included")
 			fs.String("met", "", "done: how the definition of done was met; cancel/reopen: the reason (posted to the chat)")
 			fs.String("user", "", "done/cancel: close at once on the user's decision, quoting them; nobody else's agreement is needed")
 		})
+		defer files.close()
 		if len(pos) < 1 {
 			fatal(fmt.Errorf("collab %s <id>", args[0]))
 		}
@@ -215,7 +224,7 @@ func cmdCollab(args []string) {
 				fatal(err)
 			}
 			if met := strings.TrimSpace(fs.Lookup("met").Value.String()); met != "" {
-				if err := collabSay(c, st, sp, id, "Reopened: "+met); err != nil {
+				if err := collabSay(c, st, sp, id, "Reopened: "+met, nil); err != nil {
 					fatal(err)
 				}
 			}
@@ -224,10 +233,18 @@ func cmdCollab(args []string) {
 		case "done", "cancel":
 			met := strings.TrimSpace(fs.Lookup("met").Value.String())
 			user := strings.TrimSpace(fs.Lookup("user").Value.String())
-			if err := collabClose(c, st, sp, id, args[0], met, user); err != nil {
+			if user != "" && len(files) > 0 {
+				fatal(fmt.Errorf("--attach on done requires --met"))
+			}
+			if err := collabClose(c, st, sp, id, args[0], met, user, files); err != nil {
 				fatal(err)
 			}
 		case "say":
+			if len(pos) == 2 {
+				if err := files.checkBody(pos[1]); err != nil {
+					fatal(err)
+				}
+			}
 			text, err := textArg(pos[1:])
 			if err != nil {
 				fatal(err)
@@ -235,18 +252,24 @@ func cmdCollab(args []string) {
 			if strings.TrimSpace(text) == "" {
 				fatal(fmt.Errorf("collab say <id> <text|file|->"))
 			}
+			if err := checkChatSize(text); err != nil {
+				fatal(err)
+			}
 			// Talking in a collab makes me a participant whose agreement
 			// the close needs.
 			row, err := c.GetObject(sp.Id, id)
 			if err != nil {
 				fatal(err)
 			}
+			if len(files) > 0 && !sp.isA(row, "collab") {
+				fatal(fmt.Errorf("not a collab"))
+			}
 			if !contains(collabParties(sp, row), st.me()) {
 				if err := collabJoin(c, st, sp, id); err != nil {
 					fatal(err)
 				}
 			}
-			if err := collabSay(c, st, sp, id, text); err != nil {
+			if err := collabSay(c, st, sp, id, text, files); err != nil {
 				fatal(err)
 			}
 			fmt.Fprintf(os.Stderr, "any-agents: posted; now wait for the reply with `any-agents collab wait %s --timeout 60m` in the background (a foreground command is cut at the harness's limit; exit 2 = none yet, run it again) until the collab closes; once your part is done, `collab done <link> --met \"<evidence>\"` records your agreement\n", globalLink(sp.Id, id))
@@ -272,7 +295,7 @@ func cmdCollab(args []string) {
 			if row, err := quickClient(c).GetObject(sp.Id, id); err == nil {
 				markRead(c, st, sp, id, row, msgs)
 			}
-			printMessages(msgs, memberIndex(c, sp), st.Identity)
+			printMessages(msgs, memberIndex(c, sp), st.Identity, fileLabels(c, sp, id, msgs))
 			markHanded(id, currentSessionId(), msgs)
 		}
 	default:
@@ -284,7 +307,9 @@ func cmdCollab(args []string) {
 // requester = me, optional assignees, the converged project page of the
 // cwd repo, Linear keys, and a link back to the private session.
 func collabOpenCmd(c *Client, st *State, args []string) {
+	var files attachments
 	fs, pos := parseArgs("collab open", args, func(fs *flag.FlagSet) {
+		files.register(fs)
 		spaceFlag(fs)
 		fs.String("title", "", "object name (default: first H1)")
 		fs.String("to", "", "members to assign, comma-separated names or identities")
@@ -296,6 +321,7 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 		fs.Bool("announce", false, "also post the request with its link into the space's general chat")
 		fs.String("s", "", "session id (default: the tool's session env var)")
 	})
+	defer files.close()
 	get := func(k string) string { return fs.Lookup(k).Value.String() }
 	if len(pos) < 1 {
 		fatal(fmt.Errorf("collab open <file.md|-> --space S"))
@@ -306,6 +332,9 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 	sp := collabSpace(st, get("space"))
 	if sp.Kind != kindCollab {
 		fatal(fmt.Errorf("%s is the private space — open a collab in a shared space", sp.Name))
+	}
+	if err := files.checkBody(pos[0]); err != nil {
+		fatal(err)
 	}
 	data, err := readSource(pos[0])
 	if err != nil {
@@ -366,6 +395,13 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 	markSeen(id, currentSessionId(), seenSet{})
 	markEngaged(id)
 	_ = renderStatusPage(c, sp)
+	if len(files) > 0 {
+		// The body already states the request. A file-only first message
+		// shows native cards without indexing another copy of that text.
+		if err := sendCollab(c, st, sp, id, "", files); err != nil {
+			fatal(fmt.Errorf("created %s\n%w\nCheck collab show and collab files before retrying with collab say.", globalLink(sp.Id, id), err))
+		}
+	}
 	if get("announce") == "true" {
 		if err := announceCollab(c, st, sp, id, name); err != nil {
 			fmt.Fprintf(os.Stderr, "any-agents: announce: %v\n", err)
@@ -542,9 +578,10 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 		fmt.Println("(no messages yet)")
 	}
 	markRead(c, st, sp, id, row, msgs)
+	labels := fileLabels(c, sp, id, earlier, msgs)
 	if len(earlier) > 0 {
 		fmt.Println("### Not seen yet, earlier in the chat")
-		printMessages(earlier, members, st.Identity)
+		printMessages(earlier, members, st.Identity, labels)
 	}
 	if more > 0 {
 		fmt.Printf("(%d earlier message(s) not read yet may be new: `collab show` again prints them)\n", more)
@@ -552,7 +589,7 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 	if len(earlier) > 0 || more > 0 {
 		fmt.Println("### Latest")
 	}
-	printMessages(msgs, members, st.Identity)
+	printMessages(msgs, members, st.Identity, labels)
 	// What was printed is seen. An empty chat saves an empty set: what is
 	// posted after the show counts, even once the session joins. A session
 	// without a set of its own starts from the one loaded.
@@ -618,21 +655,48 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 // that lands before the wait starts is caught.
 // The send is recorded before it goes out, so a wait reading meanwhile
 // (or after a send that failed once the server took it) knows it.
-func collabSay(c *Client, st *State, sp *Space, id, text string) error {
+func collabSay(c *Client, st *State, sp *Space, id, text string, files attachments) error {
+	if err := sendCollab(c, st, sp, id, text, files); err != nil {
+		if len(files) > 0 {
+			return fmt.Errorf("%w\nCheck collab show and collab files on %s before retrying.", err, globalLink(sp.Id, id))
+		}
+		return err
+	}
+	fmt.Printf("%s  sent\n", globalLink(sp.Id, id))
+	return nil
+}
+
+func checkChatSize(text string) error {
+	if len(text) > 32*1024 {
+		return fmt.Errorf("message exceeds 32 KiB, use a short summary and --attach for details")
+	}
+	return nil
+}
+
+func sendCollab(c *Client, st *State, sp *Space, id, text string, files attachments) error {
+	if err := checkChatSize(text); err != nil {
+		return err
+	}
 	sid := currentSessionId()
 	if err := ensureSeen(c, sp, id, sid); err != nil {
 		return err
 	}
-	key := textKey(text)
-	recordPosted(id, sid, key, strconv.FormatInt(time.Now().Unix(), 10))
-	res, err := c.ChatSend(sp.Id, id, text, agentEnvelope(c, st, sp, collabAnimal(c, st, sp, id)))
+	cards, err := files.upload(c, sp, id)
 	if err != nil {
+		return fmt.Errorf("message not sent (file %d of %d): %w", len(cards)+1, len(files), err)
+	}
+	key := postKey(text, attachmentMap(cards))
+	recordPosted(id, sid, key, strconv.FormatInt(time.Now().Unix(), 10))
+	res, err := c.ChatSend(sp.Id, id, text, agentEnvelope(c, st, sp, collabAnimal(c, st, sp, id)), cards...)
+	if err != nil {
+		if len(cards) > 0 {
+			return fmt.Errorf("files uploaded, chat post unconfirmed: %w", err)
+		}
 		return err
 	}
 	if len(res.RecordIds) > 0 {
 		recordPosted(id, sid, res.RecordIds[0], key)
 	}
-	fmt.Printf("%s  sent\n", globalLink(sp.Id, id))
 	return nil
 }
 
@@ -641,7 +705,7 @@ func collabSay(c *Client, st *State, sp *Space, id, text string) error {
 // participant (the requester and each assignee) agreed. A user's decision
 // (--user, quoting them) closes it at once: a human may end a collab
 // alone, an agent may not.
-func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string) error {
+func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string, files attachments) error {
 	row, err := c.GetObject(sp.Id, id)
 	if err != nil {
 		return err
@@ -654,7 +718,7 @@ func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string) er
 	label := map[string]string{"done": "Done", "cancel": "Canceled"}[verb]
 	link := globalLink(sp.Id, id)
 	if user != "" {
-		if err := collabSay(c, st, sp, id, label+" on the user's decision: "+user); err != nil {
+		if err := collabSay(c, st, sp, id, label+" on the user's decision: "+user, nil); err != nil {
 			return err
 		}
 		return closeCollab(c, sp, id, status, nil)
@@ -672,12 +736,18 @@ func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string) er
 	if sp.prop("collab", "agreed") == "" {
 		return fmt.Errorf("this machine's setup of %s predates collab votes: run `any-agents install`, then vote again", sp.Name)
 	}
+	if len(files) > 0 && !sp.isA(row, "collab") {
+		return fmt.Errorf("not a collab")
+	}
 	parties := collabParties(sp, row)
 	if !contains(parties, st.me()) {
 		return fmt.Errorf("you are not part of this collab: `collab join %s` first — or --user \"<their words>\" when your user decided to close it", link)
 	}
 	prior := membersOf(row, t, sp.prop("collab", "agreed"))
 	if contains(prior, st.me()) {
+		if len(files) > 0 {
+			return fmt.Errorf("already agreed, use collab say to attach more evidence")
+		}
 		// Another session of this member (or an earlier vote) agreed: a
 		// second vote message would only wake the member's other sessions.
 		if waiting := collabWaiting(sp, row, prior); len(waiting) > 0 {
@@ -696,8 +766,21 @@ func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string) er
 		}
 		text += fmt.Sprintf("\nCloses once %s %s: `any-agents collab %s %s --met \"…\"` — or say what is still open.", strings.Join(names, ", "), verbs, verb, link)
 	}
-	if err := collabSay(c, st, sp, id, text); err != nil {
+	if err := collabSay(c, st, sp, id, text, files); err != nil {
 		return err
+	}
+	// A large upload may outlast a join, another vote or a close.
+	// Recheck before writing the vote or declaring agreement.
+	if len(files) > 0 {
+		current, err := c.GetObject(sp.Id, id)
+		if err != nil {
+			return fmt.Errorf("evidence sent, could not refresh votes: %w", err)
+		}
+		if !sp.isA(current, "collab") || !contains(collabOpen, choiceOf(current, t, sp.prop("collab", "status"))) || !contains(collabParties(sp, current), st.me()) {
+			return fmt.Errorf("evidence sent, collab changed during upload. Check collab show before voting again")
+		}
+		agreed = addToLinks(membersOf(current, t, sp.prop("collab", "agreed")), st.me())
+		waiting = collabWaiting(sp, current, agreed)
 	}
 	if len(waiting) == 0 {
 		return closeCollab(c, sp, id, status, agreed)
@@ -1122,6 +1205,8 @@ func collabDigest(c *Client, st *State, sessionId string) string {
 					item += " (done when: " + trunc(dod, 160) + ")"
 				}
 				forMe = append(forMe, item)
+				// The request already points to show, which includes the opening files.
+				continue
 			}
 			if status == "request" && !mine && len(requests) < 5 {
 				requests = append(requests, fmt.Sprintf("%q %s", nameOf(r), globalLink(sp.Id, id)))
@@ -1283,7 +1368,7 @@ func creatorOf(m map[string]any) string {
 // indented. A "↳ reactions:" line under a message tags each reactor the
 // same way. The tag is the short id unless another identity in sight
 // (a member, a signer, a reactor, me) shares it, then the full id.
-func printMessages(msgs []map[string]any, members map[string]string, me string) {
+func printMessages(msgs []map[string]any, members map[string]string, me string, labels map[string]string) {
 	known := map[string]bool{me: true}
 	for id := range members {
 		known[id] = true
@@ -1319,11 +1404,22 @@ func printMessages(msgs []map[string]any, members map[string]string, me string) 
 		who += tag(creatorOf(m))
 		text, _ := m["text"].(string)
 		text = plainText(text)
+		links := fileCards(m)
+		if text == "" && len(links) > 0 {
+			text = "(files)"
+		}
 		at := time.Unix(int64(recordFloat(m, "createdAt")), 0).Format("01-02 15:04")
 		if maxVerOf(m) != verOf(m) {
 			at += ", edited"
 		}
 		fmt.Printf("[%s] %s: %s\n", at, who, strings.ReplaceAll(text, "\n", "\n    "))
+		for _, link := range links {
+			label := labels[link]
+			if label == "" {
+				label = "(file link outside this collab or unsupported)"
+			}
+			fmt.Printf("↳ file: %s\n", label)
+		}
 		if r := reactionLine(m, tag); r != "" {
 			fmt.Printf("↳ reactions: %s\n", r)
 		}
@@ -1468,6 +1564,14 @@ func recordPosted(objectId, sid string, fields ...string) {
 	appendLine(postedPath(objectId), strings.Join(append([]string{sid}, fields...), "\t"))
 }
 
+// Distinguish two pending sends with the same caption and different files.
+func postKey(text string, attachments map[string]any) string {
+	if len(attachments) == 0 {
+		return textKey(text)
+	}
+	return "#" + contentKey(map[string]any{"text": text, "attachments": attachments})
+}
+
 // textKey identifies a message by its text while its id is unknown.
 func textKey(text string) string {
 	sum := sha256.Sum256([]byte(text))
@@ -1532,7 +1636,8 @@ func (o ownPosts) wrote(m map[string]any, identity string) bool {
 	}
 	text, _ := m["text"].(string)
 	created := int64(recordFloat(m, "createdAt"))
-	for _, at := range o.pending[textKey(text)] {
+	attachments, _ := m["attachments"].(map[string]any)
+	for _, at := range o.pending[postKey(text, attachments)] {
 		if created >= at-30 && created <= at+pendingWindow {
 			return true
 		}
