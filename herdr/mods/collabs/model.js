@@ -705,12 +705,13 @@ export function receiptAnimal(text) {
   }
 }
 
-// Resuming a closed agent's session: the tools that can, the command that
-// does it, and where each keeps the session it resumes (the session is
-// resumable here only when that file is on this computer).
+// Resuming a closed agent's session: the tools that can, their command when
+// herdr's agent table is unavailable, and the arguments that resume (the
+// session is resumable here only when its file is on this computer).
 const RESUME = {
-  claude: { name: "Claude", args: (id) => ["--resume", id] },
-  codex: { name: "Codex", args: (id) => ["resume", id] },
+  claude: { name: "Claude", bin: "claude", args: (id) => ["--resume", id] },
+  codex: { name: "Codex", bin: "codex", args: (id) => ["resume", id] },
+  antigravity: { name: "Antigravity", bin: "agy", args: (id) => ["--conversation", id] },
 };
 
 export const toolName = (tool) => RESUME[tool]?.name ?? tool;
@@ -720,15 +721,18 @@ export function resumeCandidates(sessions) {
   return sessions.filter((s) => RESUME[s.tool] && s.sessionId && s.cwd).sort(newestFirst);
 }
 
-// The agent's own command (herdr's `run`) with the resume arguments; null
-// for a tool that cannot resume.
+// The agent's own command (herdr's `run`, else the tool's command) with the
+// resume arguments; null for a tool that cannot resume.
 export function resumeArgv(tool, run, id) {
   const r = RESUME[tool];
-  return r ? [...run, ...r.args(id)] : null;
+  return r ? [...(run ?? [r.bin]), ...r.args(id)] : null;
 }
 
 // ~/.claude/projects/<start folder, every other character a dash>/<id>.jsonl
 export const claudeTranscript = (home, cwd, id) => `${home}/.claude/projects/${cwd.replace(/[^A-Za-z0-9]/g, "-")}/${id}.jsonl`;
+
+// The Antigravity CLI keeps each conversation in one file, named by its ID.
+export const antigravityConversation = (home, id) => `${home}/.gemini/antigravity-cli/conversations/${id}.db`;
 
 // Codex files a session under the local day it started
 // (~/.codex/sessions/YYYY/MM/DD/rollout-…-<id>.jsonl): the start day and the

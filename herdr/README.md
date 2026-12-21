@@ -49,8 +49,8 @@ goes through an agent.
   (⌃ ⌄ move between messages), and each account has its own color, yours
   the accent.
 - **Resume:** when the sessions on this computer that worked on a collab
-  have ended, its pane offers to resume the newest one (Claude Code or
-  Codex).
+  have ended, its pane offers to resume the newest one (Claude Code, Codex
+  or Antigravity).
 - **Join:** **Join…** picks who takes part: a new agent in a folder for
   the collab's repo, or an agent already running (this tab's first), which
   herdr asks to join by typing the request into it once you have no draft

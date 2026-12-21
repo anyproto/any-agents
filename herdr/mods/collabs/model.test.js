@@ -227,14 +227,18 @@ test("bareTab, sameTab and sessionTerminal: one tab or terminal, named from eith
 });
 
 test("resume: candidates, commands and where each tool keeps its sessions", async () => {
-  const { resumeCandidates, resumeArgv, claudeTranscript, codexDayDirs, toolName } = await import("./model.js");
+  const { resumeCandidates, resumeArgv, claudeTranscript, antigravityConversation, codexDayDirs, toolName } = await import("./model.js");
   const s = (id, tool, at, extra = {}) => ({ id, tool, sessionId: `sid-${id}`, cwd: "/r/x", modifiedAt: at, ...extra });
-  const got = resumeCandidates([s("a", "claude", 1), s("b", "codex", 3), s("c", "gemini", 4), s("d", "claude", 2, { cwd: "" }), s("e", "claude", 5, { sessionId: "" })]);
-  assert.deepEqual(got.map((x) => x.id), ["b", "a"]);
+  const got = resumeCandidates([s("a", "claude", 1), s("b", "codex", 3), s("c", "gemini", 4), s("d", "claude", 2, { cwd: "" }), s("e", "claude", 5, { sessionId: "" }), s("f", "antigravity", 6)]);
+  assert.deepEqual(got.map((x) => x.id), ["f", "b", "a"]);
 
   assert.deepEqual(resumeArgv("claude", ["claude"], "S"), ["claude", "--resume", "S"]);
   assert.deepEqual(resumeArgv("codex", ["codex", "--yolo"], "S"), ["codex", "--yolo", "resume", "S"]);
+  assert.deepEqual(resumeArgv("antigravity", ["agy"], "S"), ["agy", "--conversation", "S"]);
   assert.equal(resumeArgv("gemini", ["gemini"], "S"), null);
+  // Without herdr's agent table, each tool's own command.
+  assert.deepEqual(resumeArgv("claude", undefined, "S"), ["claude", "--resume", "S"]);
+  assert.deepEqual(resumeArgv("antigravity", undefined, "S"), ["agy", "--conversation", "S"]);
 
   // Claude: one folder per start folder, every other character a dash.
   assert.equal(
@@ -248,8 +252,11 @@ test("resume: candidates, commands and where each tool keeps its sessions", asyn
     "/h/.codex/sessions/2026/11/27",
   ]);
   assert.deepEqual(codexDayDirs("/h", null), []);
+  // Antigravity: one file per conversation.
+  assert.equal(antigravityConversation("/h", "S"), "/h/.gemini/antigravity-cli/conversations/S.db");
   assert.equal(toolName("codex"), "Codex");
   assert.equal(toolName("claude"), "Claude");
+  assert.equal(toolName("antigravity"), "Antigravity");
 });
 
 test("decodeSession reads the start time", () => {
