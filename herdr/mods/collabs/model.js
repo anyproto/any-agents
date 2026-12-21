@@ -124,12 +124,13 @@ export function inbox(collabs, me) {
 }
 
 // The All collabs filter: every word of `query` appears, case ignored, in
-// the title, the space, the status or the name of the requester or an
-// assignee. An empty query matches everything.
+// the title, the space, the status, the PR ("any-sync#858", so "858" and
+// "#858" match too) or the name of the requester or an assignee. An empty
+// query matches everything.
 export function collabMatches(c, query, name = (id) => id ?? "") {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
-  const hay = [c.name, c.spaceName, c.status?.replace("_", " "), name(c.requester), ...c.assignees.map(name)].join(" ").toLowerCase();
+  const hay = [c.name, c.spaceName, c.status?.replace("_", " "), c.pr && prLabel(c.pr), name(c.requester), ...c.assignees.map(name)].join(" ").toLowerCase();
   return words.every((w) => hay.includes(w));
 }
 

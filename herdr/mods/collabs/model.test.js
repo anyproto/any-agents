@@ -82,7 +82,7 @@ test("inbox: closed collabs of mine stay listed while unread", () => {
   assert.equal(v.unread, 1); // the open ones only
 });
 
-test("collabMatches: every word, in the title, the space or a person", () => {
+test("collabMatches: every word, in the title, the space, the PR or a person", () => {
   const names = { R: "Alex", H: "Sam" };
   const name = (id) => names[id] ?? id;
   const c = { ...collab("c", { status: "in_progress", requester: "R", assignees: ["H"] }), name: "Review: Wasmtime 51", spaceName: "Team Agents" };
@@ -93,6 +93,14 @@ test("collabMatches: every word, in the title, the space or a person", () => {
   assert.equal(collabMatches(c, "sam team", name), true);
   assert.equal(collabMatches(c, "in progress", name), true);
   assert.equal(collabMatches(c, "wasm bob", name), false);
+
+  const withPr = { ...c, pr: "https://github.com/anyproto/any-sync/pull/858" };
+  assert.equal(collabMatches(withPr, "858", name), true);
+  assert.equal(collabMatches(withPr, "#858", name), true);
+  assert.equal(collabMatches(withPr, "any-sync#858", name), true);
+  assert.equal(collabMatches(withPr, "wasm 858", name), true);
+  assert.equal(collabMatches(c, "858", name), false);
+  assert.equal(collabMatches(withPr, "#859", name), false);
 });
 
 test("waitingFor lists parties that have not agreed", () => {

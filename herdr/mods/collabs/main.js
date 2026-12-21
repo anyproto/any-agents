@@ -77,7 +77,7 @@ export default class Collabs extends View {
     this.live = new Live();
     this.view = { asking: [], yours: [], open: [], others: [], closed: [], unreadClosed: [], unread: 0 };
     if (this.part === "inbox") {
-      this.filter = InputState.new({ placeholder: "Filter: words of a title, a person or a space" });
+      this.filter = InputState.new({ placeholder: "Filter: words of a title, a person, a space or a PR" });
       this.filter.on("change", (_e, cx) => cx.notify());
     }
     this.seen = null; // what the block last told the user about
