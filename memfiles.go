@@ -165,6 +165,21 @@ func resolveScope(dir string) string {
 }
 
 func resolveScopeUncached(dir string) string {
+	if top, _, _, originURL, _, ok := fastInspectGitDir(dir); ok {
+		if originURL != "" {
+			u := strings.TrimSpace(originURL)
+			u = strings.TrimSuffix(u, ".git")
+			if i := strings.LastIndexAny(u, "/:"); i >= 0 {
+				u = u[i+1:]
+			}
+			if u != "" {
+				return slugify(u)
+			}
+		}
+		if top != "" {
+			return slugify(filepath.Base(top))
+		}
+	}
 	out, err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Output()
 	if err == nil {
 		u := strings.TrimSpace(string(out))

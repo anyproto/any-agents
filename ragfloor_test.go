@@ -2,7 +2,8 @@ package main
 
 import "testing"
 
-// Only a hybrid reply injects, at the floor of its score scale.
+// Strict Phase 1A / SA5 gate: ONLY mode=="hybrid" && scoreScale=="unit" && vectorStatus=="used"
+// injects automatic prompt hits, at the 0.90 floor (or ANY_AGENTS_RAG_MIN).
 func TestRagFloor(t *testing.T) {
 	t.Setenv("ANY_AGENTS_RAG_MIN", "")
 	for _, c := range []struct {
@@ -11,10 +12,11 @@ func TestRagFloor(t *testing.T) {
 		floor float64
 		ok    bool
 	}{
-		{"hybrid on the unit scale", SearchResult{Mode: "hybrid", ScoreScale: "unit"}, 0.90, true},
-		{"hybrid with the raw sum", SearchResult{Mode: "hybrid"}, 0.030, true},
-		{"fell back to full text", SearchResult{Mode: "fts"}, 0, false},
-		{"vector only", SearchResult{Mode: "vector"}, 0, false},
+		{"hybrid on unit scale with vector used", SearchResult{Mode: "hybrid", ScoreScale: "unit", VectorStatus: "used"}, 0.90, true},
+		{"hybrid without vectorStatus used", SearchResult{Mode: "hybrid", ScoreScale: "unit", VectorStatus: "unavailable"}, 0, false},
+		{"hybrid with raw sum (no unit scale)", SearchResult{Mode: "hybrid", VectorStatus: "used"}, 0, false},
+		{"fell back to full text", SearchResult{Mode: "fts", VectorStatus: "disabled"}, 0, false},
+		{"vector only", SearchResult{Mode: "vector", VectorStatus: "used"}, 0, false},
 		{"no mode", SearchResult{}, 0, false},
 	} {
 		if floor, ok := ragFloor(&c.res); floor != c.floor || ok != c.ok {
@@ -22,12 +24,12 @@ func TestRagFloor(t *testing.T) {
 		}
 	}
 
-	// The override sets the floor on the unit scale only.
+	// The override sets the floor on the strict hybrid+unit+used gate only.
 	t.Setenv("ANY_AGENTS_RAG_MIN", "0.5")
-	if floor, ok := ragFloor(&SearchResult{Mode: "hybrid", ScoreScale: "unit"}); floor != 0.5 || !ok {
-		t.Errorf("override on the unit scale: %v, %v", floor, ok)
+	if floor, ok := ragFloor(&SearchResult{Mode: "hybrid", ScoreScale: "unit", VectorStatus: "used"}); floor != 0.5 || !ok {
+		t.Errorf("override on strict gate: %v, %v", floor, ok)
 	}
-	if floor, ok := ragFloor(&SearchResult{Mode: "hybrid"}); floor != 0.030 || !ok {
-		t.Errorf("override on the raw scale: %v, %v", floor, ok)
+	if floor, ok := ragFloor(&SearchResult{Mode: "hybrid"}); floor != 0 || ok {
+		t.Errorf("override without unit scale/vectorStatus: %v, %v", floor, ok)
 	}
 }

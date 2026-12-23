@@ -12,6 +12,9 @@ import (
 // unchanged page writes nothing.
 func renderStatusPage(c *Client, sp *Space) error {
 	root := sp.owner("app")
+	if root == "" {
+		return nil
+	}
 	projects := nameIndex(c, sp, "project")
 	link := func(id string) string { return globalLink(sp.Id, id) }
 	var b strings.Builder
@@ -162,5 +165,26 @@ func renderStatusPage(c *Client, sp *Space) error {
 				choiceOf(m, t, sp.prop("machine", "status")), day(recordFloat(group(m, t), sp.prop("machine", "lastSeen"))))
 		}
 	}
-	return c.MarkdownPut(sp.Id, root, b.String())
+	return putStatusMarkdown(c, sp, root, b.String())
+}
+
+// putStatusMarkdown writes the rendered status page to the app root, falling back
+// to a deterministic child page when a server rejects markdown writes on a __type__ root.
+func putStatusMarkdown(c *Client, sp *Space, root, content string) error {
+	err := c.MarkdownPut(sp.Id, root, content)
+	if err == nil {
+		return nil
+	}
+	ae, ok := err.(*apiError)
+	if !ok || (ae.Status != 500 && ae.Status != 404 && ae.Status != 400) {
+		return err
+	}
+	childID, cerr := c.BundleChild(sp.Id, bundleApp, "status", pageType, nil)
+	if cerr != nil {
+		return err
+	}
+	if row, gerr := c.GetObject(sp.Id, childID); gerr == nil && nameOf(row) == "" {
+		_ = c.SetProperties(sp.Id, childID, "any", map[string]any{"name": sp.Name + " status"})
+	}
+	return c.MarkdownPut(sp.Id, childID, content)
 }

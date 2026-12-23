@@ -4,7 +4,9 @@ VERSION ?= $(shell git describe --tags --always --dirty)
 PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
 build:
-	go build -o bin/any-agents .
+	mkdir -p bin
+	go build -o bin/any-connect .
+	cp -f bin/any-connect bin/any-agents
 
 test:
 	go test ./...

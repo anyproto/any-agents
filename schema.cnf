@@ -112,6 +112,10 @@ project:
         - status: {name: "Status", type: "choice"}
         - memories: {name: "Memories", type: "number"}
         - lastActivity: {name: "Last activity", type: "datetime"}
+        - ownerTerm: {name: "Owner term", type: "text", index: "none", hideEmpty: true}
+        - repoIds: {name: "Repo IDs", type: "array", index: "none", hideEmpty: true}
+        - reviewers: {name: "Reviewers", type: "array", index: "none", hideEmpty: true}
+        - authors: {name: "Authors", type: "array", index: "none", hideEmpty: true}
     choices.status:
         - active: {name: "Active", color: "green"}
         - archived: {name: "Archived", color: "grey"}
@@ -159,6 +163,10 @@ session:
         - sharedFrom: {name: "Shared from", type: "url", index: "none", hideEmpty: true}
         - terminal: {name: "Terminal", type: "text", index: "none", hideEmpty: true, private: true}
         - collabs: {name: "Collabs", type: "links", index: "none", hideEmpty: true, private: true}
+        - model: {name: "Model", type: "text", index: "none", hideEmpty: true}
+        - tokensIn: {name: "Tokens in", type: "number", index: "none", hideEmpty: true}
+        - tokensOut: {name: "Tokens out", type: "number", index: "none", hideEmpty: true}
+        - toolCalls: {name: "Tool calls", type: "number", index: "none", hideEmpty: true}
     choices.status:
         - active: {name: "Active", color: "green"}
         - ended: {name: "Ended", color: "grey"}
@@ -309,4 +317,130 @@ collab:
         - in_progress: {name: "In progress", color: "blue"}
         - done: {name: "Done", color: "green"}
         - canceled: {name: "Canceled", color: "grey"}
+---
+origin:
+    id: "connect-origin/v1"
+    name: "Origin"
+    xKey: "connect_origin"
+    collection: true
+    derived: true
+    hidden: true
+    icon: {glyph: "stamp", color: "grey"}
+    properties:
+        - actor: {name: "Actor", type: "choice", index: "none", hideEmpty: true}
+        - harness: {name: "Harness", type: "text", index: "none", hideEmpty: true}
+        - seat: {name: "Seat", type: "text", index: "none", hideEmpty: true}
+        - sessionKey: {name: "Session key", type: "text", index: "none", hideEmpty: true}
+        - model: {name: "Model", type: "text", index: "none", hideEmpty: true}
+        - acceptedVersion: {name: "Accepted version", type: "text", index: "none", hideEmpty: true}
+        - reviewBasis: {name: "Review basis", type: "object", index: "none", hideEmpty: true}
+        - contributors: {name: "Contributors", type: "array", index: "none", hideEmpty: true}
+    choices.actor:
+        - agent: {name: "Agent", color: "purple"}
+        - human: {name: "Human", color: "blue"}
+        - gardener: {name: "Gardener", color: "green"}
+---
+decision:
+    id: "mp.decision/v1"
+    name: "Decision"
+    xKey: "mp_decision"
+    collection: true
+    derived: true
+    icon: {glyph: "scale", color: "orange"}
+    properties:
+        - status: {name: "Status", type: "choice"}
+        - area: {name: "Area", type: "choice", multiple: true}
+        - decidedAt: {name: "Decided at", type: "datetime", hideEmpty: true}
+        - session: {name: "Session", type: "relation", to: ["mp_session"], hideEmpty: true}
+        - supersedes: {name: "Supersedes", type: "relation", multiple: true, to: ["mp_decision"], hideEmpty: true}
+        - ref: {name: "Ref", type: "text", hideEmpty: true}
+        - repo: {name: "Repo", type: "text", hideEmpty: true}
+        - key: {name: "Key", type: "text", hideEmpty: true}
+        - tags: {name: "Tags", type: "choice", multiple: true, hideEmpty: true}
+    choices.status:
+        - proposed: {name: "Proposed", color: "yellow"}
+        - accepted: {name: "Accepted", color: "green"}
+        - superseded: {name: "Superseded", color: "grey"}
+        - rejected: {name: "Rejected", color: "red"}
+    choices.area:
+        - export: {name: "Export", color: "blue"}
+        - ui: {name: "UI", color: "purple"}
+        - chat: {name: "Chat", color: "orange"}
+        - storage: {name: "Storage", color: "teal"}
+        - api: {name: "API", color: "green"}
+        - auth: {name: "Auth", color: "red"}
+        - general: {name: "General", color: "grey"}
+    choices.tags:
+        - core: {name: "Core", color: "blue"}
+        - perf: {name: "Perf", color: "orange"}
+        - security: {name: "Security", color: "red"}
+        - compat: {name: "Compat", color: "teal"}
+---
+learning:
+    id: "mp.learning/v1"
+    name: "Learning"
+    xKey: "mp_learning"
+    collection: true
+    derived: true
+    icon: {glyph: "lightbulb", color: "yellow"}
+    properties:
+        - kind: {name: "Kind", type: "choice"}
+        - area: {name: "Area", type: "choice", multiple: true}
+        - confidence: {name: "Confidence", type: "choice", hideEmpty: true}
+        - stale: {name: "Stale", type: "checkbox"}
+        - verifiedAt: {name: "Verified at", type: "datetime", hideEmpty: true}
+        - session: {name: "Session", type: "relation", to: ["mp_session"], hideEmpty: true}
+        - ref: {name: "Ref", type: "text", hideEmpty: true}
+        - repo: {name: "Repo", type: "text", hideEmpty: true}
+        - key: {name: "Key", type: "text", hideEmpty: true}
+        - tags: {name: "Tags", type: "choice", multiple: true, hideEmpty: true}
+    choices.kind:
+        - trap: {name: "Trap", color: "red"}
+        - pattern: {name: "Pattern", color: "blue"}
+        - howto: {name: "How-to", color: "green"}
+        - fact: {name: "Fact", color: "teal"}
+        - tool: {name: "Tool", color: "purple"}
+        - preference: {name: "Preference", color: "orange"}
+    choices.area:
+        - export: {name: "Export", color: "blue"}
+        - ui: {name: "UI", color: "purple"}
+        - chat: {name: "Chat", color: "orange"}
+        - storage: {name: "Storage", color: "teal"}
+        - api: {name: "API", color: "green"}
+        - auth: {name: "Auth", color: "red"}
+        - general: {name: "General", color: "grey"}
+    choices.confidence:
+        - high: {name: "High", color: "green"}
+        - medium: {name: "Medium", color: "yellow"}
+        - low: {name: "Low", color: "grey"}
+    choices.tags:
+        - core: {name: "Core", color: "blue"}
+        - perf: {name: "Perf", color: "orange"}
+        - security: {name: "Security", color: "red"}
+        - compat: {name: "Compat", color: "teal"}
+---
+review:
+    id: "connect-review/v1"
+    name: "Connect Reviews"
+    xKey: "connect_review"
+    derived: true
+    hidden: true
+    icon: {glyph: "check-circle", color: "green"}
+    records:
+        ---
+        reviews:
+            name: "Reviews"
+            displayName: "Immutable Decision Reviews"
+            idRule: "auto"
+            deleteBy: "none"
+            mutableBy: "never"
+            reviewStamps: true
+            fields:
+                - targetId: {kind: "string", required: true}
+                - action: {kind: "string", required: true}
+                - acceptedVersion: {kind: "string", required: true}
+                - reviewBasis: {kind: "object", required: true}
+                - actor: {kind: "string"}
+                - note: {kind: "string"}
+        ---
 ---

@@ -46,6 +46,17 @@ func existed(c *Client, id string, st *State) bool {
 	return err == nil && synced
 }
 
+// ownRoleIn returns this account's role in a listed space. A space this
+// device has not opened yet is listed without one. Reading it opens it.
+func ownRoleIn(c *Client, s SpaceInfo) string {
+	if s.OwnRole == "" || s.OwnRole == "none" {
+		if info, err := c.GetSpace(s.Id); err == nil {
+			return info.OwnRole
+		}
+	}
+	return s.OwnRole
+}
+
 // resolvePrivateSpace finds the private space by name, or creates it.
 func resolvePrivateSpace(c *Client, create bool) (string, string, error) {
 	spaces, err := c.ListSpaces()
@@ -57,12 +68,12 @@ func resolvePrivateSpace(c *Client, create bool) (string, string, error) {
 		if s.Name != name {
 			continue
 		}
-		switch s.OwnRole {
+		switch role := ownRoleIn(c, s); role {
 		case "owner":
 		case "", "none":
 			return "", "", fmt.Errorf("space %q is not loaded on this device yet — wait for sync and run again", name)
 		default:
-			return "", "", fmt.Errorf("space %q is shared with this account (%s), not its own — set ANY_AGENTS_SPACE to another name", name, s.OwnRole)
+			return "", "", fmt.Errorf("space %q is shared with this account (%s), not its own — set ANY_AGENTS_SPACE to another name", name, role)
 		}
 		if ours, err := ownsSpace(c, s.Id); err != nil {
 			return "", "", err
@@ -223,25 +234,17 @@ func ensureBundles(c *Client, sp *Space) (complete bool, err error) {
 		for _, p := range props {
 			bs.Props[p.XKey] = p.Id
 		}
-		// Additive schema evolution: a draft property the registered
-		// bundle lacks is added to its root; ids derive from (root, xKey),
-		// so members converge on the same property.
+		// Never call POST .../properties (add-property) to
+		// evolve bundle schemas — any v0.7.3 mints duplicate random columns offline!
+		// Bundle ensure (POST .../bundles) already heals missing declared properties
+		// with deterministic (rootId, xKey) IDs. If a property is still absent (for
+		// example on a reader waiting for a writer to ensure), mark incomplete so a
+		// future ensure re-checks after sync.
 		for _, d := range drafts[name].Properties {
-			if _, ok := bs.Props[d.XKey]; ok {
-				continue
-			}
-			var pid string
-			if collectionBundles[name] {
-				pid, err = c.AddCollectionProperty(sp.Id, b.RootId, d)
-			} else {
-				pid, err = c.AddProperty(sp.Id, b.RootId, d)
-			}
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "any-agents: %s: property %s not added (%v); a writer's any-agents adds it, this machine retries\n", drafts[name].Id, d.XKey, err)
+			if _, ok := bs.Props[d.XKey]; !ok {
+				fmt.Fprintf(os.Stderr, "any-agents: %s: property %s missing after bundle ensure; a writer's any-connect heals it, this machine retries\n", drafts[name].Id, d.XKey)
 				complete = false
-				continue
 			}
-			bs.Props[d.XKey] = pid
 		}
 		var parts []PartInfo
 		if !collectionBundles[name] {

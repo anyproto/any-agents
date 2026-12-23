@@ -101,37 +101,8 @@ func cmdMemory(args []string) {
 			items = append(items, shareItem{item: item, path: path})
 			records = append(records, item.upsertRecord(shortId(st.Identity)))
 		}
-		res, err := c.Upsert(sp.Id, sp.owner("app"), sp.coll(dsMemories), records)
-		if err != nil {
+		if err := shareMemories(c, st, cwd, scope, sp, items, records, get("move") == "true"); err != nil {
 			fatal(err)
-		}
-		rejected := map[string]bool{}
-		for _, rej := range res.Rejections {
-			hint := ""
-			if strings.Contains(rej.Reason, "author") {
-				hint = " — a memory with this slug was published by another member"
-			}
-			fmt.Fprintf(os.Stderr, "any-agents: %s: %s%s\n", rej.Id, rej.Reason, hint)
-			rejected[rej.Id] = true
-		}
-		var ok []shareItem
-		for _, it := range items {
-			if !rejected[it.item.Id()] {
-				ok = append(ok, it)
-			}
-		}
-		if get("move") == "true" {
-			if err := moveToShared(c, st, cwd, scope, sp, ok); err != nil {
-				fatal(err)
-			}
-		} else {
-			for _, it := range ok {
-				fmt.Printf("%s shared to %s as %s\n", it.item.Slug, sp.Name, it.item.Id())
-			}
-		}
-		refreshProjectCounts(c, sp)
-		if len(rejected) > 0 {
-			os.Exit(1)
 		}
 	case "unshare":
 		if len(pos) < 1 || get("space") == "" {
@@ -205,6 +176,49 @@ type shareItem struct {
 	path string // absolute path of the file that was shared
 }
 
+// shareMemories publishes the items and reports each one, also when only
+// some of them reached the space. Only a confirmed item is moved, every
+// other one keeps its private copy.
+func shareMemories(c *Client, st *State, cwd, scope string, sp *Space, items []shareItem, records []UpsertRecord, move bool) error {
+	res, _ := c.Upsert(sp.Id, sp.owner("app"), sp.coll(dsMemories), records)
+	for _, rej := range res.Rejections {
+		hint := ""
+		if strings.Contains(rej.Reason, "author") {
+			hint = " — a memory with this slug was published by another member"
+		}
+		fmt.Fprintf(os.Stderr, "any-agents: %s: %s%s\n", rej.Id, rej.Reason, hint)
+	}
+	var ok []shareItem
+	for _, it := range items {
+		id := it.item.Id()
+		if res.Stored[id] {
+			ok = append(ok, it)
+		} else if res.Unconfirmed[id] != nil {
+			fmt.Fprintf(os.Stderr, "any-agents: %s: %s\n", id, res.problem(id))
+		}
+	}
+	var moved bool
+	var moveErr error
+	if move && len(ok) > 0 {
+		moved, moveErr = moveToShared(c, st, cwd, scope, sp, ok)
+	}
+	if !moved {
+		for _, it := range ok {
+			fmt.Printf("%s shared to %s as %s\n", it.item.Slug, sp.Name, it.item.Id())
+		}
+	}
+	if len(ok) > 0 {
+		refreshProjectCounts(c, sp)
+	}
+	if moveErr != nil {
+		return moveErr
+	}
+	if n := len(items) - len(ok); n > 0 {
+		return fmt.Errorf("%d of %d not shared to %s, their private copies are unchanged", n, len(items), sp.Name)
+	}
+	return nil
+}
+
 // retractRecord is the upsert that unshares or deletes a memory in place.
 func retractRecord(id, origin string) UpsertRecord {
 	return UpsertRecord{Id: id, Fields: map[string]any{
@@ -215,16 +229,17 @@ func retractRecord(id, origin string) UpsertRecord {
 // retracted, the private files removed and forgotten by the sync state
 // (so no push resurrects them), and the mirror refreshed so the memories
 // reappear under memory/shared/<space>/ as this member's editable entries.
-func moveToShared(c *Client, st *State, cwd, scope string, to *Space, items []shareItem) error {
+// It reports whether the items moved, also when only a later step failed.
+func moveToShared(c *Client, st *State, cwd, scope string, to *Space, items []shareItem) (moved bool, err error) {
 	priv := st.private()
 	memDir := currentTool().MemoryDir(cwd)
 	ss, err := loadSyncState(syncStateName(memDir))
 	if err != nil {
-		return err
+		return false, fmt.Errorf("shared, but the private copies are still there: %w", err)
 	}
 	remote, err := fetchScopeRaw(c, priv, scope)
 	if err != nil {
-		return err
+		return false, fmt.Errorf("shared, but the private copies are still there: %w", err)
 	}
 	origin := shortId(st.Identity)
 	var retract []UpsertRecord
@@ -236,7 +251,7 @@ func moveToShared(c *Client, st *State, cwd, scope string, to *Space, items []sh
 	if len(retract) > 0 {
 		res, err := c.Upsert(priv.Id, priv.owner("app"), priv.coll(dsMemories), retract)
 		if err != nil {
-			return err
+			return false, fmt.Errorf("shared, but the private copies are still there: %w", err)
 		}
 		for _, rej := range res.Rejections {
 			fmt.Fprintf(os.Stderr, "any-agents: retract %s: %s\n", rej.Id, rej.Reason)
@@ -248,13 +263,16 @@ func moveToShared(c *Client, st *State, cwd, scope string, to *Space, items []sh
 			_ = os.Remove(it.path)
 		}
 		delete(ss.Records, it.item.Id())
+		delete(ss.Sent, it.item.Id())
 		fmt.Printf("%s moved to %s as %s\n", it.item.Slug, to.Name, it.item.Id())
 	}
 	if err := ss.save(); err != nil {
-		return err
+		return true, err
 	}
 	refreshProjectCounts(c, priv)
 	shared := pullSharedMemory(c, st, cwd)
-	_, err = pullMemory(c, priv, cwd, false, shared)
-	return err
+	if _, err = pullMemory(c, priv, cwd, false, shared); err != nil {
+		err = fmt.Errorf("moved, but the memory folder could not be refreshed: %w", err)
+	}
+	return true, err
 }

@@ -12,7 +12,8 @@ import (
 
 // Match the command itself. Mentions of the binary in another command,
 // a status message, or another handler in the group belong to the user.
-var bridgeCommand = regexp.MustCompile(`^(?:/(?:[a-zA-Z0-9_./-]+/)?)?(any-agents|any-claude) hook (?:--tool (claude|codex|antigravity) )?(session-start|session-end|post-tool|prompt|stop)$`)
+var bridgeCommand = regexp.MustCompile(`^(?:/(?:[a-zA-Z0-9_./-]+/)?)?(any-connect|any-agents|any-claude) hook (?:--tool (claude|codex|antigravity) )?(session-start|session-end|post-tool|prompt|stop)$`)
+var multimemHookCommand = regexp.MustCompile(`(?:^|\s|/)?(?:\.multimem/kit/hooks\.py|\.multimem/kit/antigravity\.py|skills/multimem/hooks\.py|multimem/hooks\.py)(?:\s|$)`)
 var plainShellPath = regexp.MustCompile(`^[a-zA-Z0-9_./-]+$`)
 
 func shellPath(path string) string {

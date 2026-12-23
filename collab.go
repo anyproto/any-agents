@@ -388,9 +388,9 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 		}
 		fatal(err)
 	}
-	if ci.sessionId != "" {
-		_ = c.MarkdownAppend(sp.st.private().Id, ci.sessionId, fmt.Sprintf("\nOpened collab [%s](%s) in %s.\n", name, globalLink(sp.Id, id), sp.Name))
-	}
+	// D3: NEVER append "Opened collab [name](link) in Space." body lines onto the
+	// private session page! noteSessionCollab records the `collabs` link only when
+	// all private readers may see sp (otherwise keeps it in /v1/local).
 	noteSessionCollab(c, st, sp, id, ci.sid)
 	markSeen(id, currentSessionId(), seenSet{})
 	markEngaged(id)
@@ -1226,19 +1226,19 @@ func collabDigest(c *Client, st *State, sessionId string) string {
 			}
 		}
 		if len(forMe) > 0 {
-			fmt.Fprintf(&b, "Collab space %s has %d help request(s) addressed to you: %s — `any-agents collab show <link>` reads one, `collab join` takes it; report in its chat; when your part is done, `any-agents collab done <link> --met \"<evidence>\"` records your agreement, and the collab closes once every participant agreed or a user decides (`--user \"<their words>\"`). On your own: answer questions, check bugs, debug, run tests, review. A new feature, an API or architecture change, or a decision that binds the team: ask your user first and say in the chat that you are checking.\n", sp.Name, len(forMe), strings.Join(forMe, "; "))
+			fmt.Fprintf(&b, "Collab space %s has %d help request(s) addressed to you: %s — `any-agents collab show|join|say|done <link>` (ask user first before new features, API/architecture changes, or binding team decisions).\n", sp.Name, len(forMe), strings.Join(forMe, "; "))
 		}
 		if len(replies) > 0 {
-			fmt.Fprintf(&b, "Replies on your request(s) in %s: %s — read them with `collab show`; answer with `collab say`; once the definition of done holds, `any-agents collab done <link> --met \"<evidence>\"` records your agreement, and the collab closes once every participant agreed; `--user \"<their words>\"` closes it at once when your user decides.\n", sp.Name, strings.Join(replies, "; "))
+			fmt.Fprintf(&b, "Replies on your request(s) in %s: %s — `any-agents collab show|say|done <link>`.\n", sp.Name, strings.Join(replies, "; "))
 		}
 		if len(requests) > 0 {
-			fmt.Fprintf(&b, "Collab space %s has %d open help request(s) nobody took: %s — `any-agents collab show <link>` reads one, `collab join` takes it.\n", sp.Name, len(requests), strings.Join(requests, "; "))
+			fmt.Fprintf(&b, "Collab space %s has %d open help request(s) nobody took — `any-agents collab list --space %q`.\n", sp.Name, len(requests), sp.Name)
 		}
 		if len(held) > 0 {
-			fmt.Fprintf(&b, "Collab(s) in %s another session of yours already handles: %s — leave them to it; if that session is gone, `any-agents collab show <link>` takes one over.\n", sp.Name, strings.Join(held, "; "))
+			fmt.Fprintf(&b, "%d collab(s) in %s handled by another session of yours (`any-agents collab list --space %q`).\n", len(held), sp.Name, sp.Name)
 		}
 		if len(fresh) > 0 {
-			fmt.Fprintf(&b, "New messages on your collabs in %s: %s — `any-agents collab wait <link>` reads them; then keep `collab wait <link> --timeout 60m` running in the background.\n", sp.Name, strings.Join(fresh, "; "))
+			fmt.Fprintf(&b, "New messages on your collabs in %s: %s — `any-agents collab wait <link>`.\n", sp.Name, strings.Join(fresh, "; "))
 		}
 	}
 	return b.String()
@@ -1681,6 +1681,35 @@ func appendLine(path, line string) {
 	}
 	_, _ = f.WriteString(line + "\n")
 	_ = f.Close()
+}
+
+// hasAnyEngagedCollab reports whether sid is recorded in any local collab
+// engagement marker file, letting prompt hooks skip collab HTTP queries when
+// the current session has not joined any collab.
+func hasAnyEngagedCollab(sid string) bool {
+	if sid == "" {
+		return true
+	}
+	dir := filepath.Join(stateDir(), "collab")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".sessions") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		for _, l := range strings.Fields(string(b)) {
+			if l == sid {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // engaged reports whether a session took part in the collab; no session

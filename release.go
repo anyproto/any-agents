@@ -394,7 +394,7 @@ func releaseDigest(c *Client, st *State, cwd string) string {
 	var newest map[string]any
 	var newestSp *Space
 	for _, sp := range append([]*Space{st.private()}, st.collabs()...) {
-		if !sp.ready() {
+		if !sp.ready() || !sp.has("release") {
 			continue
 		}
 		if scope != "any-agents" {

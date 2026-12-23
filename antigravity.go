@@ -105,8 +105,19 @@ func (*antigravityTool) ParseHookInput(r io.Reader) *hookInput {
 		source = "startup"
 	}
 
+	// Connect adapter rule (03-harness-adapters.md §2):
+	// On subagent hooks, put rootConversationId in SessionId (empty if absent)
+	// and conversationId in ChildId.
+	sessionID := in.ConversationId
+	childID := ""
+	if subagent {
+		sessionID = in.RootConversationId
+		childID = in.ConversationId
+	}
+
 	return &hookInput{
-		SessionId:      in.ConversationId,
+		SessionId:      sessionID,
+		ChildId:        childID,
 		TranscriptPath: in.TranscriptPath,
 		Cwd:            cwd,
 		Source:         source,
