@@ -280,6 +280,10 @@ func TestD3RoutingAndAllowlist(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		reqBodies = append(reqBodies, r.Method+" "+r.URL.Path+" "+string(b))
 		switch {
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/oa-space"):
+			_, _ = w.Write([]byte(`{"id":"oa-space","name":"Owner archive","ownRole":"owner"}`))
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/oa-space/members"):
+			_, _ = w.Write([]byte(`{"members":[{"identity":"owner-1","permission":"owner","status":"active"}]}`))
 		case r.Method == "POST" && strings.Contains(r.URL.Path, "/files"):
 			parts := strings.Split(r.URL.Path, "/")
 			uploadedSpaces = append(uploadedSpaces, parts[3])

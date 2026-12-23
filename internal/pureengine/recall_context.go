@@ -12,7 +12,7 @@ var worktreeLocation = regexp.MustCompile(`(?i)\b((?:in|within|from|inside|shari
 // PromptSearchQuery expands conversational terms only in automatic recall.
 // Direct searches retain the terms requested by the caller.
 func PromptSearchQuery(prompt string) string {
-	return NormalizeRecallQuery(locationTerms(prompt))
+	return NormalizeRecallQuery(locationTerms(ExtractPrimaryPromptIntent(prompt)))
 }
 
 func locationTerms(text string) string {

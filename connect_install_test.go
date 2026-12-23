@@ -37,6 +37,10 @@ func TestConnectInstallAllDryRunApplyAndUninstall(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"acct-1","techSpaceId":"tech-1"}`))
 		case r.Method == "GET" && p == "/v1/spaces":
 			_, _ = w.Write([]byte(`{"spaces":[{"id":"priv-1","name":"Agents","ownRole":"owner"},{"id":"oa-1","name":"Owner archive","ownRole":"owner"}]}`))
+		case r.Method == "GET" && p == "/v1/spaces/oa-1":
+			_, _ = w.Write([]byte(`{"id":"oa-1","name":"Owner archive","ownRole":"owner"}`))
+		case r.Method == "GET" && p == "/v1/spaces/oa-1/members":
+			_, _ = w.Write([]byte(`{"members":[{"identity":"acct-1","permission":"owner","status":"active"}]}`))
 		case strings.HasSuffix(p, "/bundles") && r.Method == "GET":
 			_, _ = w.Write([]byte(`{"bundles":[{"id":"agents/v1","rootId":"t-app"}],"synced":true}`))
 		case strings.HasSuffix(p, "/bundles") && r.Method == "POST":

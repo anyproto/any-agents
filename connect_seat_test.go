@@ -106,6 +106,10 @@ func d34Client(t *testing.T, sessionRow map[string]any) (*Client, *d34Rec) {
 		rec.mu.Unlock()
 		p := r.URL.Path
 		switch {
+		case r.Method == "GET" && strings.HasSuffix(p, "/oa-space"):
+			_, _ = w.Write([]byte(`{"id":"oa-space","name":"Owner archive","ownRole":"owner"}`))
+		case r.Method == "GET" && strings.HasSuffix(p, "/oa-space/members"):
+			_, _ = w.Write([]byte(`{"members":[{"identity":"owner-1","permission":"owner","status":"active"}]}`))
 		case strings.HasSuffix(p, "/objects/query"):
 			if sessionRow != nil {
 				_ = json.NewEncoder(w).Encode(map[string]any{"records": []any{sessionRow}})
@@ -579,7 +583,8 @@ func TestVerifierD34TurnMetadataAllowlistAndCounts(t *testing.T) {
 
 func d34Transcript(t *testing.T) string {
 	tf := filepath.Join(t.TempDir(), "t.jsonl")
-	_ = os.WriteFile(tf, []byte(`{"type":"tool_result","content":"BRIEF REPLY SECRET"}`+"\n"), 0o600)
+	body := strings.Repeat(`{"type":"tool_result","content":"BRIEF REPLY SECRET"}`+"\n", 8)
+	_ = os.WriteFile(tf, []byte(body), 0o600)
 	return tf
 }
 
@@ -625,6 +630,9 @@ func TestVerifierD34TranscriptRoutingMatrix(t *testing.T) {
 			for _, u := range ups {
 				if !strings.Contains(u.Path, "/"+k.wantUploadSpace+"/") || !strings.HasSuffix(u.Path, "/files") {
 					t.Errorf("upload escaped %s: %v", k.wantUploadSpace, u)
+				}
+				if !strings.HasPrefix(strings.TrimSpace(u.Body), "{") && !strings.HasPrefix(u.Body, "\x1f\x8b") {
+					t.Errorf("expected gzipped segment payload in %s", u.Path)
 				}
 			}
 			if len(agentsTranscript) != 0 {

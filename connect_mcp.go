@@ -123,8 +123,9 @@ func mcpToolSchemas() []map[string]any {
 					"space":     map[string]any{"type": "string"},
 					"done_when": map[string]any{"type": "string"},
 					"met":       map[string]any{"type": "string"},
-					"user":      map[string]any{"type": "string"},
-					"session":   map[string]any{"type": "string"},
+					"user":            map[string]any{"type": "string"},
+					"timeout_seconds": map[string]any{"type": "integer"},
+					"session":         map[string]any{"type": "string"},
 				},
 			},
 		},
@@ -339,16 +340,21 @@ func (s *MCPServer) callTool(name string, args map[string]any, meta map[string]a
 		return fmt.Sprintf("%s%s\nref: %s\nstatus: %s", prefix, res.Receipt, res.Ref, res.Status), false
 
 	case "collab":
+		timeoutSec := 0
+		if rawTO, ok := args["timeout_seconds"].(float64); ok {
+			timeoutSec = int(rawTO)
+		}
 		out, err := ConnectCollab(s.Client, s.State, caller, CollabArgs{
-			Action:   strArg("action"),
-			Ref:      strArg("ref"),
-			Text:     strArg("text"),
-			To:       strArg("to"),
-			Space:    strArg("space"),
-			DoneWhen: strArg("done_when"),
-			Met:      strArg("met"),
-			User:     strArg("user"),
-			Session:  strArg("session"),
+			Action:         strArg("action"),
+			Ref:            strArg("ref"),
+			Text:           strArg("text"),
+			To:             strArg("to"),
+			Space:          strArg("space"),
+			DoneWhen:       strArg("done_when"),
+			Met:            strArg("met"),
+			User:           strArg("user"),
+			TimeoutSeconds: timeoutSec,
+			Session:        strArg("session"),
 		})
 		if err != nil {
 			return "error: " + err.Error(), true

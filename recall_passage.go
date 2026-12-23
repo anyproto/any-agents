@@ -195,7 +195,15 @@ func promptPassageWithBudget(sp *Space, h SearchHit, d *pureengine.DerivedState,
 		if h.Dataset == "" || h.Dataset != sp.coll(dsMemories) {
 			return promptPassage{}, false
 		}
+		if shared {
+			budget = remaining
+		} else if remaining == promptBodyBudget {
+			budget = remaining - promptPassageBudget
+		}
 		text := pureengine.SelectRecallSnippet("", h.Data, prompt, "memory", budget)
+		if text == pureengine.RecallReadNotice && remaining > budget {
+			text = pureengine.SelectRecallSnippet("", h.Data, prompt, "memory", remaining)
+		}
 		if text == "" || text == pureengine.RecallReadNotice || utf8.RuneCountInString(text) > allowed {
 			return promptPassage{}, false
 		}

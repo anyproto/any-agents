@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -16,7 +18,7 @@ var (
 	recallLeadWrapRe     = regexp.MustCompile(`(?i)^\s*(?:can we|could you|please|let'?s|pull (?:the|te) latest main and)\s+(?:implement|fix|do|check)\s+(?:this|that|it)\s*(?:cleanly)?\s*:?\s*`)
 	recallMultiSpaceRe   = regexp.MustCompile(`\s+`)
 	recallDirectiveRe    = regexp.MustCompile(`(?i)^\s*(?:yes|yep|yeah|ok|okay|sure|please|now|done|just)\b`)
-	recallShortcutRe     = regexp.MustCompile(`(?i)(?:cmd(?:/ctrl)?|ctrl|⌘|command|shift|alt|opt|option)\s*[+-]\s*([a-z0-9]+)|⌘\s*([a-z0-9])`)
+	recallShortcutRe     = regexp.MustCompile(`(?i)(?:cmd(?:/ctrl)?|ctrl|⌘|command|shift|alt|opt|option)\s*(?:\+\s*([a-z0-9]+)|-\s*([a-z0-9]|enter|return|tab|space|esc|escape|backspace|delete|up|down|left|right|click|f[1-9]|f1[0-2]))\b|⌘\s*([a-z0-9])\b`)
 	recallSelectAllRe    = regexp.MustCompile(`(?i)\bselect[\s-]+all\b`)
 	recallSkipURLSegment = map[string]bool{
 		"https:": true, "http:": true, "": true,
@@ -68,8 +70,30 @@ var recallStopWords = map[string]bool{
 	"issue": true, "issues": true, "pull": true, "blob": true, "tree": true,
 	"write": true, "writing": true, "written": true, "explain": true,
 	"simple": true, "words": true, "carefully": true, "maybe": true,
-	"suggest": true, "sure": true, "recall": true, "any": true,
+	"suggest": true, "sure": true, "any": true,
 	"format": true, "parse": true, "rename": true, "list": true, "show": true,
+	// Common Russian function/conversational words so Cyrillic prompts don't drown out topic stems.
+	"и": true, "в": true, "во": true, "не": true, "что": true, "он": true, "на": true,
+	"я": true, "с": true, "со": true, "как": true, "а": true, "то": true, "все": true,
+	"она": true, "так": true, "его": true, "но": true, "да": true, "ты": true, "к": true,
+	"у": true, "же": true, "вы": true, "за": true, "бы": true, "по": true, "только": true,
+	"ее": true, "её": true, "мне": true, "было": true, "вот": true, "от": true, "меня": true,
+	"еще": true, "ещё": true, "нет": true, "о": true, "из": true, "ему": true, "теперь": true,
+	"когда": true, "даже": true, "ну": true, "ли": true, "если": true, "уже": true, "или": true,
+	"ни": true, "быть": true, "был": true, "до": true, "вас": true, "вам": true, "ведь": true,
+	"там": true, "потом": true, "себя": true, "может": true, "они": true, "тут": true, "где": true,
+	"есть": true, "надо": true, "для": true, "мы": true, "тебя": true, "их": true, "чем": true,
+	"была": true, "сам": true, "без": true, "чего": true, "раз": true, "тоже": true, "под": true,
+	"будет": true, "тогда": true, "кто": true, "этот": true, "того": true, "потому": true,
+	"этого": true, "какой": true, "здесь": true, "этом": true, "мой": true, "чтобы": true,
+	"сейчас": true, "были": true, "куда": true, "зачем": true, "всех": true, "можно": true,
+	"при": true, "два": true, "об": true, "другой": true, "после": true, "над": true,
+	"больше": true, "тот": true, "через": true, "эти": true, "нас": true, "про": true,
+	"всего": true, "них": true, "много": true, "эту": true, "моя": true, "хорошо": true,
+	"этой": true, "перед": true, "лучше": true, "том": true, "такой": true, "более": true,
+	"конечно": true, "между": true, "это": true, "почему": true, "давай": true, "сделай": true,
+	"покажи": true, "расскажи": true, "объясни": true, "привет": true, "спасибо": true,
+	"ладно": true, "окей": true, "понял": true,
 }
 
 // recallWorkItemRe matches a work-item reference as people type it: APP-101, WEB-12.
@@ -78,18 +102,22 @@ var recallWorkItemRe = regexp.MustCompile(`\b[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}\b`)
 // General syntactic patterns for conceptual/textbook reference prompts and
 // project/normative/debugging anchors (zero hardcoded library or repo names).
 var (
-	recallConceptPoliteLeadRe = regexp.MustCompile(`(?i)^(?:(?:can|could)\s+you\s+|please\s+|briefly\s+|quickly\s+|tell\s+me\s+|walk\s+me\s+through\s+|teach\s+me\s+|show\s+me\s+how\s+)+`)
+	recallConceptPoliteLeadRe = regexp.MustCompile(`(?i)^(?:(?:can|could)\s+you\s+|please\s+|briefly\s+|quickly\s+|tell\s+me\s+|walk\s+me\s+through\s+|teach\s+me\s+|show\s+me\s+how\s+|i(?:'m|\s+am)\s+trying\s+to\s+understand\s+|i\s+want\s+to\s+understand\s+|help\s+me\s+understand\s+|are\s+you\s+sure\s+about\s+|what\s+do\s+you\s+think\s+(?:of|about)\s+)+`)
 	recallConceptFrameLeadRe  = regexp.MustCompile(`(?i)^(?:in|for|with|under)\s+[^,?.]{1,42},\s+`)
 	recallConceptHowWhatRe    = regexp.MustCompile(`(?i)^(?:(?:how|what|why|when)\s+(?:does|do)|what\s+are)\s+`)
 	recallConceptHowSubjRe    = regexp.MustCompile(`(?i)^how\s+`)
 	recallConceptWhatIsRe     = regexp.MustCompile(`(?i)^what(?:'s|s|\s+is|\s+are)\s+(?:(?:the\s+)?(?:difference|differences|purpose|meaning|behavior|behaviour|default|role|syntax|semantics|lifecycle|order|effect|advantage|disadvantage|tradeoff|trade-off|definition|distinction|relationship)\b|(?:a|an)\s+)`)
 	recallConceptExplainRe    = regexp.MustCompile(`(?i)^(?:explain|describe|define|compare|contrast|summarize)\s+`)
-	recallConceptPedagLeadRe  = regexp.MustCompile(`(?i)^(?:tell\s+me\s+|walk\s+me\s+through\s+|teach\s+me\s+)`)
+	recallConceptPedagLeadRe  = regexp.MustCompile(`(?i)^(?:tell\s+me\s+|walk\s+me\s+through\s+|teach\s+me\s+|i(?:'m|\s+am)\s+trying\s+to\s+understand\s+|i\s+want\s+to\s+understand\s+|help\s+me\s+understand\s+|are\s+you\s+sure\s+about\s+|what\s+do\s+you\s+think\s+(?:of|about)\s+)`)
 	recallConceptHappensRe    = regexp.MustCompile(`(?i)^what\s+happens\s+(?:when|if)\s+`)
 	recallConceptWhichRe      = regexp.MustCompile(`(?i)^which\s+`)
 	recallConceptBoolRe       = regexp.MustCompile(`(?i)^(?:does|do|is|are)\s+`)
 	recallConceptCanRe        = regexp.MustCompile(`(?i)^(?:can|could)\s+`)
 	recallConceptCompareRe    = regexp.MustCompile(`(?i)\b(?:differ(?:s|ing)?\s+from|difference\s+between|compared\s+(?:to|with)|versus|vs\.?|in\s+standard|under\s+the\s+hood|across\s+browsers|in\s+general)\b`)
+	recallConceptMetaCmpRe    = regexp.MustCompile(`(?i)\bwhy\b.*\b(?:better|worse)\b|\b(?:better|worse)\b.*\b(?:than|compared\s+(?:to|with)|vs\.?)\b`)
+	recallMetaEvalPrefixRe    = regexp.MustCompile(`(?i)^(?:write\s+why\s+each|explain\s+why\s+each|rate\s+each|score\s+each|summarize\s+this|translate\s+this|proofread\s+this|rewrite\s+this)\b[^:\n]*:`)
+	recallErrorTraceMarkerRe  = regexp.MustCompile(`(?i)(?:\b(?:panic:|traceback|enoent|econnrefused|eaddrinuse|etimedout|sigsegv)\b|\berror:\s|\bat\s+\S+\s+\([^)]+:\d+)`)
+	recallUpperFailMarkerRe   = regexp.MustCompile(`(?m)(?:^---\s+FAIL:|^FAIL\s+\S)`)
 
 	recallAnchorFixRe       = regexp.MustCompile(`(?i)\b(?:release|build|version|patch|update|commit)\s+(?:fixed|resolved|repaired|regressed|broke)\b`)
 	recallAnchorNormativeRe = regexp.MustCompile(`(?i)\b(?:should|must|supposed\s+to|safe\s+to|okay\s+to|ok\s+to|prefer|preferred|convention|policy|decision|workflow|guideline)\b`)
@@ -136,7 +164,13 @@ func ConceptualReferenceTier(prompt string) int {
 	if core == "" {
 		return 0
 	}
-	if hadPedagLead && (recallConceptHowSubjRe.MatchString(core) || recallConceptExplainRe.MatchString(core) || recallConceptHowWhatRe.MatchString(core)) {
+	if hadPedagLead && (recallConceptHowSubjRe.MatchString(core) || recallConceptExplainRe.MatchString(core) || recallConceptHowWhatRe.MatchString(core) || recallConceptMetaCmpRe.MatchString(core)) {
+		return 2
+	}
+	if recallConceptMetaCmpRe.MatchString(core) && !strings.Contains(p, "?") {
+		return 2
+	}
+	if strings.HasPrefix(strings.ToLower(p), "are you sure about ") || strings.HasPrefix(strings.ToLower(p), "what do you think ") {
 		return 2
 	}
 	if recallConceptHowWhatRe.MatchString(core) ||
@@ -153,6 +187,29 @@ func ConceptualReferenceTier(prompt string) int {
 		return 1
 	}
 	return 0
+}
+
+// ExtractPrimaryPromptIntent strips pasted rubric tables or prose blobs after a short
+// meta-evaluation directive ("write why each of these far from 10: <table...>") when the
+// pasted body has no runtime error/traceback markers.
+func ExtractPrimaryPromptIntent(prompt string) string {
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return ""
+	}
+	loc := recallMetaEvalPrefixRe.FindStringIndex(p)
+	if loc == nil {
+		return p
+	}
+	lead := strings.TrimSpace(p[:loc[1]-1])
+	rest := p[loc[1]:]
+	if utf8.RuneCountInString(lead) >= 120 || len(rest) < 300 {
+		return p
+	}
+	if recallErrorTraceMarkerRe.MatchString(rest) || recallUpperFailMarkerRe.MatchString(rest) {
+		return p
+	}
+	return lead
 }
 
 // IsConceptualReferencePrompt reports whether a prompt is classified as an unanchored
@@ -195,7 +252,57 @@ func NormalizeRecallQuery(prompt string) string {
 	return s
 }
 
+func isASCIIWord(w string) bool {
+	for i := 0; i < len(w); i++ {
+		if w[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isCyrillicWord(w string) bool {
+	hasCyr := false
+	for _, r := range w {
+		if unicode.Is(unicode.Cyrillic, r) {
+			hasCyr = true
+		} else if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return hasCyr
+}
+
+var russianSuffixes = []string{
+	"ами", "ями", "ого", "его", "ому", "ему", "ать", "ять", "ить", "еть",
+	"ется", "ются", "ов", "ев", "ей", "ам", "ям", "ах", "ях", "ом", "ем",
+	"ой", "ую", "юю", "ый", "ий", "ая", "яя", "ое", "ее", "ые", "ие",
+	"а", "я", "ы", "и", "у", "ю", "е", "о",
+}
+
+func stemRussian(w string) string {
+	n := utf8.RuneCountInString(w)
+	if n < 5 {
+		return w
+	}
+	for _, suf := range russianSuffixes {
+		if strings.HasSuffix(w, suf) {
+			base := w[:len(w)-len(suf)]
+			if utf8.RuneCountInString(base) >= 4 {
+				return base
+			}
+		}
+	}
+	return w
+}
+
 func recallStem(w string) string {
+	if !isASCIIWord(w) {
+		if isCyrillicWord(w) {
+			return stemRussian(w)
+		}
+		return w
+	}
 	if len(w) <= 3 {
 		return w
 	}
@@ -365,26 +472,57 @@ func isASCIIAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-// forEachRecallRawWord scans [A-Za-z0-9]+(?:[-+.][A-Za-z0-9]+)* tokens without regex or allocation.
+// forEachRecallRawWord scans word tokens (ASCII fast path + Unicode letters/numbers)
+// with internal '-', '+', '.' connectors without regex allocation.
 func forEachRecallRawWord(s string, fn func(rw string)) {
 	n := len(s)
-	i := 0
-	for i < n {
-		for i < n && !isASCIIAlnum(s[i]) {
-			i++
-		}
-		if i >= n {
-			break
-		}
-		start := i
-		for i < n && isASCIIAlnum(s[i]) {
-			i++
-		}
-		for i+1 < n && (s[i] == '-' || s[i] == '+' || s[i] == '.') && isASCIIAlnum(s[i+1]) {
-			i++
+	if isASCIIWord(s) {
+		i := 0
+		for i < n {
+			for i < n && !isASCIIAlnum(s[i]) {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			start := i
 			for i < n && isASCIIAlnum(s[i]) {
 				i++
 			}
+			for i+1 < n && (s[i] == '-' || s[i] == '+' || s[i] == '.') && isASCIIAlnum(s[i+1]) {
+				i++
+				for i < n && isASCIIAlnum(s[i]) {
+					i++
+				}
+			}
+			fn(s[start:i])
+		}
+		return
+	}
+	isWordRune := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }
+	i := 0
+	for i < n {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if !isWordRune(r) {
+			i += sz
+			continue
+		}
+		start := i
+		i += sz
+		for i < n {
+			r, sz = utf8.DecodeRuneInString(s[i:])
+			if isWordRune(r) {
+				i += sz
+				continue
+			}
+			if (r == '-' || r == '+' || r == '.') && i+sz < n {
+				nr, _ := utf8.DecodeRuneInString(s[i+sz:])
+				if isWordRune(nr) {
+					i += sz
+					continue
+				}
+			}
+			break
 		}
 		fn(s[start:i])
 	}
@@ -483,6 +621,9 @@ func (buf *recallTokenBuffer) tokenize(text string) (words, ids []string, bigram
 				key = strings.ToLower(m[2])
 			}
 			if key == "" {
+				key = strings.ToLower(m[3])
+			}
+			if key == "" {
 				continue
 			}
 			full := strings.ReplaceAll(strings.ToLower(m[0]), "⌘", "cmd+")
@@ -508,11 +649,11 @@ func (buf *recallTokenBuffer) tokenize(text string) (words, ids []string, bigram
 
 	prevStem := ""
 	addWord := func(word string) {
-		if len(word) < 2 || recallStopWords[word] || (len(word) < 3 && allDigits(word)) {
+		if utf8.RuneCountInString(word) < 2 || recallStopWords[word] || (len(word) < 3 && allDigits(word)) {
 			return
 		}
 		st := recallStem(word)
-		if len(st) < 2 || (st != word && recallStopWords[st]) {
+		if utf8.RuneCountInString(st) < 2 || (st != word && recallStopWords[st]) {
 			return
 		}
 		words = append(words, st)
@@ -522,7 +663,7 @@ func (buf *recallTokenBuffer) tokenize(text string) (words, ids []string, bigram
 		prevStem = st
 	}
 	forEachRecallRawWord(norm, func(rw string) {
-		if len(rw) < 2 {
+		if utf8.RuneCountInString(rw) < 2 {
 			return
 		}
 		// Lowercase ASCII words have no identifier features or separators.
@@ -591,7 +732,21 @@ var recallConversationalWords = map[string]bool{
 
 // IsEligibleRecallPrompt decides whether a prompt should trigger automatic recall.
 func IsEligibleRecallPrompt(prompt string) bool {
-	p := strings.TrimSpace(prompt)
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "!") {
+		return false
+	}
+	// Skip internal harness compaction, question-reply, and approval-assessor wrappers.
+	for _, prefix := range []string{
+		"<send_user_message_question_reply>",
+		"This session is being continued from a previous conversation that ran out of context.",
+		"The following is the Codex agent history ",
+	} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return false
+		}
+	}
+	p := ExtractPrimaryPromptIntent(trimmed)
 	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "!") {
 		return false
 	}
@@ -615,10 +770,11 @@ func IsEligibleRecallPrompt(prompt string) bool {
 		}
 	}
 	nFields := len(strings.Fields(p))
-	if len(p) >= 20 && nFields >= 4 && (len(words) >= 2 || len(ids) >= 1) {
+	nRunes := utf8.RuneCountInString(p)
+	if nRunes >= 20 && nFields >= 4 && (len(words) >= 2 || len(ids) >= 1) {
 		return true
 	}
-	if len(p) >= 12 && nFields >= 2 && (len(ids) >= 1 || len(words) >= 3) {
+	if nRunes >= 12 && nFields >= 2 && (len(ids) >= 1 || len(words) >= 3) {
 		return true
 	}
 	return false
@@ -1236,6 +1392,94 @@ func workItemRefs(prompt string) []string {
 	return sortCompact(out)
 }
 
+func nonASCIIShare(words []string) float64 {
+	if len(words) == 0 {
+		return 0
+	}
+	n := 0
+	for _, w := range words {
+		if !isASCIIWord(w) {
+			n++
+		}
+	}
+	return float64(n) / float64(len(words))
+}
+
+func isCrossScriptWords(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	sa, sb := nonASCIIShare(a), nonASCIIShare(b)
+	return (sa >= 0.50 && sb < 0.25) || (sb >= 0.50 && sa < 0.25)
+}
+
+// ScoreMemoryCandidate gates a plain `.md` memory hit using raw vector cosine plus
+// smoothed lexical evidence (with ConceptualReferenceTier elevation and cross-script
+// semantic corroboration), preventing rank-1 unit-normalized RRF scores from injecting
+// unrelated memories on generic prompts.
+func ScoreMemoryCandidate(prompt, recordID, text string, vecCos, runnerUpCos float64, hasVector, bothLegs bool, minScore float64) (float64, bool) {
+	if minScore <= 0 {
+		minScore = 0.90
+	}
+	qText := ExtractPrimaryPromptIntent(prompt)
+	qWords, qIDs, _ := TokenizeRecall(qText)
+	if len(qWords) == 0 && len(qIDs) == 0 {
+		return 0, false
+	}
+	dWords, dIDs, _ := TokenizeRecall(strings.ReplaceAll(recordID, ":", " ") + " " + text)
+	sharedWords := sortedIntersectionCount(qWords, dWords)
+	sharedIDs := sortedIntersectionCount(qIDs, dIDs)
+	// Smoothed IDF (N=16, df=1) for plain memory rows outside the Decision/Learning index.
+	unitIDF := math.Log(17.0/2.0) + 1.0
+	promptIDF := unitIDF*float64(len(qWords)) + 0.9*unitIDF*float64(len(qIDs))
+	matchedIDF := unitIDF*float64(sharedWords) + 0.9*unitIDF*float64(sharedIDs)
+	coverage := 0.0
+	if promptIDF > 0 {
+		coverage = min(1.0, matchedIDF/promptIDF)
+	}
+	if !hasVector {
+		if bothLegs && sharedWords >= 3 && coverage >= recallCovFull {
+			return 0.5 + 0.5*coverage, true
+		}
+		return 0, false
+	}
+	evidenceFloor := recallEvidenceMin * (minScore / 0.90)
+	evidence := vecCos + recallLexWeight*min(matchedIDF, recallLexCap)*min(1.0, coverage/recallCovFull)
+	if bothLegs && sharedWords >= 2 && coverage >= recallCovFull && vecCos >= recallCosFloor {
+		evidence += 2 * recallServerBonus
+	}
+	tier := ConceptualReferenceTier(qText)
+	if tier == 0 && isCrossScriptWords(qWords, dWords) {
+		crossOK := vecCos >= 0.55 || (vecCos >= 0.47 && ((runnerUpCos > 0 && vecCos-runnerUpCos >= 0.10) || (runnerUpCos == 0 && vecCos >= 0.52)))
+		if crossOK {
+			score := max(evidence, evidenceFloor)
+			if bothLegs {
+				score += recallServerBonus
+			}
+			return score, true
+		}
+		return evidence, false
+	}
+	cosOK := vecCos >= recallCosFloor || (bothLegs && sharedWords >= 3 && coverage >= 0.30 && vecCos >= 0.47)
+	if !cosOK || evidence < evidenceFloor {
+		return evidence, false
+	}
+	if tier >= 2 {
+		if vecCos < recallConceptualLrnSoloCos && (vecCos < recallConceptualLrnCosFloor || evidence < evidenceFloor+recallConceptualLrnEvidenceBump) {
+			return evidence, false
+		}
+	} else if tier == 1 {
+		if vecCos < recallConceptualLrnSoloCos && (vecCos < recallConceptualSoftLrnCos || evidence < evidenceFloor+recallConceptualSoftLrnBump) {
+			return evidence, false
+		}
+	}
+	score := evidence
+	if bothLegs {
+		score += recallServerBonus
+	}
+	return score, true
+}
+
 // RankSpaceRecall decides which active Decisions and Learnings of one space a prompt recalls.
 //
 // With opts.VectorHits (the normal prompt-hook path) a candidate is judged by evidence:
@@ -1586,11 +1830,32 @@ func RankSpaceRecall(idx *RecallCorpusIndex, prompt string, serverHits []RecallS
 					}
 				}
 			}
+			// Cross-script queries (e.g. Cyrillic prompt -> English record) have structurally
+			// zero stem overlap; corroborate using raw cosine and separation from runner-up.
+			crossAccepted := false
+			if conceptualTier == 0 && sameRepo && isCrossScriptWords(qWords, doc.Words) && cos >= 0.49 {
+				if cos >= 0.55 {
+					crossAccepted = true
+				} else {
+					crossRunner := 0.0
+					for otherID, ova := range vecByObj {
+						if otherID != oid && ova.cos > crossRunner {
+							crossRunner = ova.cos
+						}
+					}
+					if crossRunner > 0 && cos-crossRunner >= 0.10 {
+						crossAccepted = true
+					}
+				}
+			}
 			// A general question about a technology matches many records by its
 			// words alone. Name those only when it asks about their project.
 			allowNear := conceptualTier == 0 || promptMentionsDocRepo
 			switch {
 			case quotedTrig, cand.WorkItemRef:
+			case crossAccepted:
+				evidence = max(evidence, evidenceFloor)
+				cand.ProjectSupport = true
 			case len(qRefs) > 0 && !sameRepo:
 				trace(doc, cand, "unrelated repository without the requested work item")
 				continue

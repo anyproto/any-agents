@@ -326,6 +326,54 @@ func SelectRecallSnippet(summary, body, prompt, kind string, maxChars int) strin
 
 	// Reserve the main passage and every recognized restriction as a unit.
 	// No partial sentences, even when a summary exhausts the budget.
+	fallbackMemory := func() string {
+		// Plain `.md` memories have no page link, so returning only RecallReadNotice
+		// would drop the memory entirely. Pack top-scored complete sections/sentences
+		// that fit, or truncate the top one cleanly at a word boundary.
+		capRunes := maxChars - 2 // reserve "\n…" or "…"
+		if capRunes <= 0 {
+			return "…"
+		}
+		sel := make([]bool, len(sections))
+		rem := capRunes
+		pickedAny := false
+		for _, cand := range scored {
+			if cand.sec.role == snippetRolePreamble && pickedAny {
+				continue
+			}
+			cost := utf8.RuneCountInString(cand.sec.text)
+			if pickedAny {
+				cost++ // newline
+			}
+			if cost <= rem {
+				sel[cand.sec.index] = true
+				rem -= cost
+				pickedAny = true
+			}
+		}
+		if pickedAny {
+			var parts []string
+			for i, sec := range sections {
+				if sel[i] {
+					parts = append(parts, sec.text)
+				}
+			}
+			return strings.Join(parts, "\n") + "\n…"
+		}
+		rs := []rune(scored[0].sec.text)
+		if len(rs) > capRunes {
+			rs = rs[:capRunes]
+			cut := len(rs)
+			for i := len(rs) - 1; i > capRunes/2; i-- {
+				if rs[i] == ' ' || rs[i] == '\n' {
+					cut = i
+					break
+				}
+			}
+			rs = rs[:cut]
+		}
+		return strings.TrimSpace(string(rs)) + "…"
+	}
 	take := func(text string) bool {
 		cost := 1 + utf8.RuneCountInString(text) // newline and text
 		if remaining < cost {
@@ -344,6 +392,9 @@ func SelectRecallSnippet(summary, body, prompt, kind string, maxChars int) strin
 		isLead := main.role == snippetRoleOperative && sec.index == main.lead
 		if isLead || sec.index == main.index || qualifiesRule(sec.role, sec.text) {
 			if !take(sec.text) {
+				if kind == "memory" {
+					return fallbackMemory()
+				}
 				return RecallReadNotice
 			}
 			selected[sec.index] = true
@@ -359,6 +410,9 @@ func SelectRecallSnippet(summary, body, prompt, kind string, maxChars int) strin
 	}
 	requiredSummary := s != "" && qualifiesRule(snippetRolePreamble, s)
 	if requiredSummary && !take(s) {
+		if kind == "memory" {
+			return fallbackMemory()
+		}
 		return RecallReadNotice
 	}
 

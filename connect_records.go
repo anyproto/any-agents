@@ -2326,15 +2326,16 @@ func buildBundlePatch(propIDs map[string]string, fields map[string]any, defaults
 // --- Operation 5: collab ---
 
 type CollabArgs struct {
-	Action   string
-	Ref      string
-	Text     string
-	To       string
-	Space    string
-	DoneWhen string
-	Met      string
-	User     string
-	Session  string
+	Action         string
+	Ref            string
+	Text           string
+	To             string
+	Space          string
+	DoneWhen       string
+	Met            string
+	User           string
+	Session        string
+	TimeoutSeconds int
 }
 
 func ConnectCollab(c *Client, st *State, caller *CallerContext, args CollabArgs) (string, error) {
@@ -2427,24 +2428,36 @@ func ConnectCollab(c *Client, st *State, caller *CallerContext, args CollabArgs)
 		}
 		switch act {
 		case "join":
-			if err := collabJoin(c, st, sp, objID); err != nil {
+			msg, err := collabJoinQuiet(c, st, sp, objID)
+			if err != nil {
 				return "", err
 			}
 			if caller != nil && caller.Tracked && caller.RootID != "" {
 				noteSessionCollabD3(c, st, sp, objID, caller.RootID)
+			}
+			if msg != "" {
+				return msg, nil
 			}
 			return fmt.Sprintf("joined collab %s/%s", sp.Id, objID), nil
 		case "say":
 			if strings.TrimSpace(args.Text) == "" {
 				return "", fmt.Errorf("collab say requires text")
 			}
-			if err := collabSay(c, st, sp, objID, args.Text, nil); err != nil {
+			msg, err := collabSayQuiet(c, st, sp, objID, args.Text, nil)
+			if err != nil {
 				return "", err
+			}
+			if msg != "" {
+				return msg, nil
 			}
 			return fmt.Sprintf("posted message to %s/%s", sp.Id, objID), nil
 		case "done", "cancel":
-			if err := collabClose(c, st, sp, objID, act, args.Met, args.User, nil); err != nil {
+			msg, err := collabCloseQuiet(c, st, sp, objID, act, args.Met, args.User, nil)
+			if err != nil {
 				return "", err
+			}
+			if msg != "" {
+				return msg, nil
 			}
 			return fmt.Sprintf("updated collab %s/%s (%s)", sp.Id, objID, act), nil
 		case "reopen":
@@ -2454,7 +2467,31 @@ func ConnectCollab(c *Client, st *State, caller *CallerContext, args CollabArgs)
 			}
 			return fmt.Sprintf("reopened collab %s/%s", sp.Id, objID), nil
 		case "wait":
-			return fmt.Sprintf("no new replies on %s/%s", sp.Id, objID), nil
+			dur := 15 * time.Second
+			if args.TimeoutSeconds > 0 {
+				dur = time.Duration(args.TimeoutSeconds) * time.Second
+			}
+			if dur < time.Second {
+				dur = time.Second
+			}
+			if dur > 55*time.Second {
+				dur = 55 * time.Second
+			}
+			msgs, closedAs, err := collabWait(c, st, sp, objID, dur, false, nil)
+			if err != nil {
+				return "", err
+			}
+			if len(msgs) > 0 {
+				members := memberIndex(c, sp)
+				labels := fileLabels(c, sp, objID, msgs)
+				formatted := formatCollabMessages(msgs, members, st.Identity, labels)
+				markHanded(objID, currentSessionId(), msgs)
+				return strings.TrimRight(formatted, "\n"), nil
+			}
+			if closedAs != "" {
+				return fmt.Sprintf("collab %s/%s closed (%s)", sp.Id, objID, closedAs), nil
+			}
+			return fmt.Sprintf("no new replies on %s/%s within %s", sp.Id, objID, dur), nil
 		}
 	}
 	return "", fmt.Errorf("unknown collab action %q (supported: open, list, show, join, say, wait, done, cancel, reopen)", args.Action)

@@ -10,6 +10,9 @@ import (
 var (
 	topicWordRe  = regexp.MustCompile(`[a-z0-9]+`)
 	topicQuoteRe = regexp.MustCompile(`['"]([^'"]{8,80})['"]`)
+	topicNegRe   = regexp.MustCompile(`(?i)\b(?:never|must\s+not|mustn't|do\s+not|don't|cannot|can't|forbid|forbidden|prohibit|prohibited|disable|disabled|disallow|disallowed|avoid|without)\b`)
+	topicPosRe   = regexp.MustCompile(`(?i)\b(?:always|must|require|required|enable|enabled|enforce|enforced)\b`)
+	topicEnvRe   = regexp.MustCompile(`(?i)\b(staging|stage|production|prod|development|dev|testing|test)\b`)
 )
 
 var topicStopWords = map[string]bool{
@@ -47,6 +50,53 @@ type TopicSig struct {
 	Quotes        []string // sorted unique normalized >=3-word quoted phrases from Title
 	TitleTokens   []string // sorted unique normalized content tokens from Title
 	SummaryTokens []string // sorted unique normalized content tokens from Title + Summary
+	Polarity      int8     // +1 affirmative directive, -1 negative/prohibitive directive, 0 neutral/mixed
+	Envs          uint8    // bitmask: 1=staging, 2=production, 4=dev, 8=test
+}
+
+func topicPolarity(title string) int8 {
+	if title == "" {
+		return 0
+	}
+	hasNeg := topicNegRe.MatchString(title)
+	// Strip "must not" before checking positive "must" so "must not X" reads as negative.
+	cleaned := regexp.MustCompile(`(?i)\bmust\s+not\b`).ReplaceAllString(title, "")
+	hasPos := topicPosRe.MatchString(cleaned)
+	switch {
+	case hasNeg && !hasPos:
+		return -1
+	case hasPos && !hasNeg:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func topicEnvs(text string) uint8 {
+	var mask uint8
+	for _, m := range topicEnvRe.FindAllString(strings.ToLower(text), -1) {
+		switch m {
+		case "staging", "stage":
+			mask |= 1
+		case "production", "prod":
+			mask |= 2
+		case "development", "dev":
+			mask |= 4
+		case "testing", "test":
+			mask |= 8
+		}
+	}
+	return mask
+}
+
+func topicConflicts(a, b TopicSig) bool {
+	if a.Polarity != 0 && b.Polarity != 0 && a.Polarity != b.Polarity {
+		return true
+	}
+	if a.Envs != 0 && b.Envs != 0 && (a.Envs&b.Envs) == 0 {
+		return true
+	}
+	return false
 }
 
 func lightStem(w string) string {
@@ -136,11 +186,17 @@ func PrecomputeTopicSig(key, title, summary string) TopicSig {
 			combined = summary
 		}
 	}
+	envs := topicEnvs(title)
+	if envs == 0 && summary != "" {
+		envs = topicEnvs(summary)
+	}
 	return TopicSig{
 		Key:           strings.ToLower(strings.TrimSpace(key)),
 		Quotes:        normalizedQuotes(title),
 		TitleTokens:   normalizedTokenSet(title),
 		SummaryTokens: normalizedTokenSet(combined),
+		Polarity:      topicPolarity(title),
+		Envs:          envs,
 	}
 }
 
@@ -177,6 +233,9 @@ func sortedHasOverlap(a, b []string) bool {
 
 // IsNearDuplicateTopic reports whether two TopicSigs represent the same underlying rule/lesson.
 func IsNearDuplicateTopic(a, b TopicSig) bool {
+	if topicConflicts(a, b) {
+		return false
+	}
 	if a.Key != "" && a.Key == b.Key {
 		return true
 	}
@@ -214,6 +273,9 @@ func IsNearDuplicateTopic(a, b TopicSig) bool {
 // topic-defining terms (e.g. a config key with a script name, or two product names).
 // Approved Decisions stay gated by strict IsNearDuplicateTopic so distinct rules never collapse.
 func IsNearDuplicateDocs(idx *RecallCorpusIndex, aID, bID string, a, b TopicSig) bool {
+	if topicConflicts(a, b) {
+		return false
+	}
 	if IsNearDuplicateTopic(a, b) {
 		// A policy and an implementation note can name the same feature.
 		// Collapse them only when their evidence is also interchangeable.

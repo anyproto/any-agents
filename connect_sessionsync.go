@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -202,22 +204,89 @@ func (j *sessionSyncJournal) pendingUploadBytes() int64 {
 	return total
 }
 
+var (
+	sessionJournalMuMap   sync.Mutex
+	sessionJournalMutexes = map[string]*sync.Mutex{}
+)
+
+func sessionJournalMutex(sessionID string) *sync.Mutex {
+	sessionJournalMuMap.Lock()
+	defer sessionJournalMuMap.Unlock()
+	m := sessionJournalMutexes[sessionID]
+	if m == nil {
+		m = &sync.Mutex{}
+		sessionJournalMutexes[sessionID] = m
+	}
+	return m
+}
+
+// withSessionJournalLock serializes overlapping hook invocations targeting the
+// same session transcript journal both within a process and across processes.
+func withSessionJournalLock(sessionID string, fn func() error) error {
+	if sessionID == "" {
+		return fn()
+	}
+	mu := sessionJournalMutex(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	dir := sessionSyncDir(sessionID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(filepath.Join(dir, "journal.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
 func (j *sessionSyncJournal) hasPermittedSegments() bool {
 	for _, seg := range j.Segments {
 		if seg.Permitted {
 			return true
 		}
 	}
+	for _, pr := range j.PinnedRevisions {
+		for _, seg := range pr.Segments {
+			if seg.Permitted {
+				return true
+			}
+		}
+	}
 	return false
 }
 
 func (j *sessionSyncJournal) needsRemoteSync() bool {
-	for _, seg := range j.Segments {
-		if seg.Permitted && seg.RemoteFileID == "" {
+	for _, pr := range j.PinnedRevisions {
+		hasPerm := false
+		for _, seg := range pr.Segments {
+			if seg.Permitted {
+				hasPerm = true
+				if seg.RemoteFileID == "" {
+					return true
+				}
+			}
+		}
+		if hasPerm && pr.ManifestFileID == "" {
 			return true
 		}
 	}
-	return j.hasPermittedSegments() && !j.ManifestSynced
+	curPerm := false
+	for _, seg := range j.Segments {
+		if seg.Permitted {
+			curPerm = true
+			if seg.RemoteFileID == "" {
+				return true
+			}
+		}
+	}
+	return curPerm && !j.ManifestSynced
 }
 
 func syncRetryBackoff(sessionID string, attempts int) time.Duration {
@@ -249,6 +318,16 @@ func syncRetryBackoff(sessionID string, attempts int) time.Duration {
 //   - Splits permitted bytes into bounded segments (syncSegmentMaxBytes), never hitting a
 //     whole-session 200 MiB cutoff.
 func captureTranscriptCheckpoint(sessionID, transcriptPath, canonicalRepoID string, ended bool) (*sessionSyncJournal, error) {
+	var j *sessionSyncJournal
+	err := withSessionJournalLock(sessionID, func() error {
+		var cerr error
+		j, cerr = captureTranscriptCheckpointUnlocked(sessionID, transcriptPath, canonicalRepoID, ended)
+		return cerr
+	})
+	return j, err
+}
+
+func captureTranscriptCheckpointUnlocked(sessionID, transcriptPath, canonicalRepoID string, ended bool) (*sessionSyncJournal, error) {
 	if sessionID == "" {
 		return nil, fmt.Errorf("missing session id")
 	}
@@ -486,30 +565,109 @@ func syncSessionJournalToOwnerArchive(c *Client, st *State, j *sessionSyncJourna
 	}
 
 	dir := sessionSyncDir(j.SessionID)
-	for i := range j.Segments {
-		seg := &j.Segments[i]
-		if !seg.Permitted || seg.RemoteFileID != "" {
-			continue
-		}
-		if existingID, ok := existingByName[seg.LocalGzFile]; ok {
-			seg.RemoteFileID = existingID
+	uploadSegments := func(segs []syncSegment) error {
+		for i := range segs {
+			seg := &segs[i]
+			if !seg.Permitted || seg.RemoteFileID != "" {
+				continue
+			}
+			if existingID, ok := existingByName[seg.LocalGzFile]; ok {
+				seg.RemoteFileID = existingID
+				_ = saveSessionSyncJournal(j)
+				continue
+			}
+			data, rerr := os.ReadFile(filepath.Join(dir, seg.LocalGzFile))
+			if rerr != nil {
+				recordSyncFailure(j, rerr)
+				return fmt.Errorf("read spooled segment %s: %w", seg.LocalGzFile, rerr)
+			}
+			fid, uerr := c.AttachFile(oa.Id, oaObjID, seg.LocalGzFile, data)
+			if uerr != nil {
+				recordSyncFailure(j, uerr)
+				return uerr
+			}
+			seg.RemoteFileID = fid
+			existingByName[seg.LocalGzFile] = fid
+			j.ManifestSynced = false
 			_ = saveSessionSyncJournal(j)
+		}
+		return nil
+	}
+
+	// Upload pinned revisions created by truncation/compaction BEFORE the active revision
+	// so earlier transcript history is never stranded locally.
+	latestPinnedManifest := ""
+	for pi := range j.PinnedRevisions {
+		pr := &j.PinnedRevisions[pi]
+		hasPerm := false
+		for _, seg := range pr.Segments {
+			if seg.Permitted {
+				hasPerm = true
+				break
+			}
+		}
+		if !hasPerm {
 			continue
 		}
-		data, rerr := os.ReadFile(filepath.Join(dir, seg.LocalGzFile))
-		if rerr != nil {
-			recordSyncFailure(j, rerr)
-			return "", fmt.Errorf("read spooled segment %s: %w", seg.LocalGzFile, rerr)
+		if err := uploadSegments(pr.Segments); err != nil {
+			return "", err
 		}
-		fid, uerr := c.AttachFile(oa.Id, oaObjID, seg.LocalGzFile, data)
-		if uerr != nil {
-			recordSyncFailure(j, uerr)
-			return "", uerr
+		if pr.ManifestFileID == "" {
+			prManifestName := fmt.Sprintf("%s%d.json", manifestFilePrefix, pr.Revision)
+			prManifest := sessionSyncManifest{
+				Version:       1,
+				SessionID:     j.SessionID,
+				Harness:       j.Harness,
+				SeatID:        j.SeatID,
+				Revision:      pr.Revision,
+				ExpectedBytes: pr.SavedOffset,
+				Ended:         false,
+				UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+				Segments:      pr.Segments,
+			}
+			prBytes, merr := json.MarshalIndent(prManifest, "", "  ")
+			if merr != nil {
+				recordSyncFailure(j, merr)
+				return "", merr
+			}
+			prMFID, uerr := c.AttachFile(oa.Id, oaObjID, prManifestName, prBytes)
+			if uerr != nil {
+				recordSyncFailure(j, uerr)
+				return "", uerr
+			}
+			pr.ManifestFileID = prMFID
+			_ = saveSessionSyncJournal(j)
 		}
-		seg.RemoteFileID = fid
-		existingByName[seg.LocalGzFile] = fid
-		j.ManifestSynced = false
+		latestPinnedManifest = pr.ManifestFileID
+	}
+
+	curHasPerm := false
+	for _, seg := range j.Segments {
+		if seg.Permitted {
+			curHasPerm = true
+			break
+		}
+	}
+	if !curHasPerm {
+		if latestPinnedManifest != "" {
+			if err := c.SetProperties(oa.Id, oaObjID, oa.owner("session"), props(oa, "session", map[string]any{
+				"transcript": fileLink(oa.Id, latestPinnedManifest),
+			})); err != nil {
+				recordSyncFailure(j, err)
+				return "", err
+			}
+			j.ManifestFileID = latestPinnedManifest
+		}
+		j.ManifestSynced = true
+		j.LastError = ""
+		j.Attempts = 0
+		j.NextRetryAt = 0
 		_ = saveSessionSyncJournal(j)
+		return ownerArchiveSpaceName, nil
+	}
+
+	if err := uploadSegments(j.Segments); err != nil {
+		return "", err
 	}
 
 	manifestName := fmt.Sprintf("%s%d.json", manifestFilePrefix, j.Revision)

@@ -52,10 +52,20 @@ func loadConnectConfig() *ConnectConfig {
 		RepoTranscriptModes: map[string]string{},
 		BriefSpaces:         map[string]string{},
 	}
-	if b, err := os.ReadFile(connectConfigPath()); err == nil {
-		if uerr := json.Unmarshal(b, cfg); uerr != nil {
-			// Corrupt config -> unknown seat reach -> fail safe as wider.
+	b, err := os.ReadFile(connectConfigPath())
+	if err != nil {
+		if !os.IsNotExist(err) {
+			// Unreadable config -> fail safe to metadata-only and unknown reach.
 			cfg.SeatReach = seatReachUnknown
+			cfg.TranscriptMode = transcriptModeMeta
+		}
+	} else if uerr := json.Unmarshal(b, cfg); uerr != nil {
+		// Corrupt config -> fail safe to metadata-only and unknown reach.
+		*cfg = ConnectConfig{
+			SeatReach:           seatReachUnknown,
+			TranscriptMode:      transcriptModeMeta,
+			RepoTranscriptModes: map[string]string{},
+			BriefSpaces:         map[string]string{},
 		}
 	}
 	if cfg.RepoTranscriptModes == nil {
@@ -168,8 +178,52 @@ func allPrivateReadersCanSee(st *State, targetSpaceID string) bool {
 	return true
 }
 
+// checkExclusiveOwnerArchive reports whether spaceID is strictly owned by this
+// account with no other active members (never a 1-to-1 or shared space).
+func checkExclusiveOwnerArchive(c *Client, spaceID string) (exclusive, loading bool) {
+	info, ierr := c.GetSpace(spaceID)
+	if ierr != nil {
+		return false, true
+	}
+	if info.OwnRole == "" || info.OwnRole == "none" {
+		return false, true
+	}
+	if info.OwnRole != "owner" {
+		return false, false
+	}
+	members, merr := c.Members(spaceID)
+	if merr != nil {
+		return false, true
+	}
+	if _, isOneToOne := resolveSpaceOwner(info, members); isOneToOne {
+		return false, false
+	}
+	active := 0
+	for _, m := range members {
+		if m.Status == "" || m.Status == "active" {
+			active++
+		}
+	}
+	if active > 1 {
+		return false, false
+	}
+	return true, false
+}
+
 // ensureOwnerArchive resolves or creates the owner-only "Owner archive" space.
 func ensureOwnerArchive(c *Client, st *State) (*Space, error) {
+	if st.OwnerArchive != "" {
+		if sp := st.ownerArchive(); sp != nil && !sp.Created {
+			exclusive, loading := checkExclusiveOwnerArchive(c, st.OwnerArchive)
+			if loading {
+				return nil, fmt.Errorf("space %q (%s) is still syncing to this device — wait and run again", ownerArchiveSpaceName, st.OwnerArchive)
+			}
+			if !exclusive {
+				// Never upload private transcripts into a space with other members.
+				st.OwnerArchive = ""
+			}
+		}
+	}
 	if sp := st.ownerArchive(); sp != nil && sp.ready() && sp.SetupVersion == setupVersion {
 		return sp, nil
 	}
@@ -183,13 +237,15 @@ func ensureOwnerArchive(c *Client, st *State) (*Space, error) {
 			if s.Name != ownerArchiveSpaceName {
 				continue
 			}
-			role := ownRoleIn(c, s)
-			if role == "owner" {
+			exclusive, sLoading := checkExclusiveOwnerArchive(c, s.Id)
+			if exclusive {
 				st.OwnerArchive = s.Id
 				st.addSpace(s.Id, ownerArchiveSpaceName, kindOwnerArchive)
 				break
 			}
-			loading = loading || role == "" || role == "none"
+			if sLoading {
+				loading = true
+			}
 		}
 		if st.OwnerArchive == "" && loading {
 			return nil, fmt.Errorf("space %q is not loaded on this device yet — wait for sync and run again", ownerArchiveSpaceName)
@@ -241,11 +297,13 @@ func visibleOwnerArchives(c *Client, st *State) ([]visibleArchive, error) {
 		}
 		sp := &Space{Id: s.Id, Name: s.Name, Kind: kindOwnerArchive} // not part of the saved state
 		waiting := fmt.Errorf("%s (%s) is still syncing to this device — wait and run again", s.Name, s.Id)
-		if role := ownRoleIn(c, s); role == "" || role == "none" {
+		exclusive, sLoading := checkExclusiveOwnerArchive(c, s.Id)
+		if sLoading {
 			out = append(out, visibleArchive{sp, waiting})
 			continue
-		} else if role != "owner" {
-			continue // another account's
+		}
+		if !exclusive {
+			continue // shared or another account's
 		}
 		bundles, synced, err := c.ListBundles(s.Id)
 		for _, b := range bundles {
@@ -273,11 +331,16 @@ func visibleOwnerArchives(c *Client, st *State) ([]visibleArchive, error) {
 //     leaving `transcript` UNSET on the Agents session page!
 //   - No 200 MiB whole-session cutoff (split into bounded segments).
 func archiveSessionTranscript(c *Client, st *State, sessionID, transcriptPath, canonicalRepoID string) (destination string, err error) {
-	j, err := captureTranscriptCheckpoint(sessionID, transcriptPath, canonicalRepoID, false)
-	if err != nil {
-		return "", err
-	}
-	return syncSessionJournalToOwnerArchive(c, st, j)
+	err = withSessionJournalLock(sessionID, func() error {
+		j, cerr := captureTranscriptCheckpointUnlocked(sessionID, transcriptPath, canonicalRepoID, false)
+		if cerr != nil {
+			return cerr
+		}
+		var serr error
+		destination, serr = syncSessionJournalToOwnerArchive(c, st, j)
+		return serr
+	})
+	return destination, err
 }
 
 // holdPrivateWrite stores a wider-seat deliberate private write (e.g., record kind=session

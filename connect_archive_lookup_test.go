@@ -64,11 +64,17 @@ func newArrivingSpaces(t *testing.T) (*Client, *arrivingSpaces) {
 		case rest == "" && r.Method == "GET":
 			role := srv.opened[space]
 			for i := range srv.visible {
-				if srv.visible[i].Id == space && role != "" {
-					srv.visible[i].OwnRole = role
+				if srv.visible[i].Id == space {
+					if role != "" {
+						srv.visible[i].OwnRole = role
+					} else if srv.visible[i].OwnRole != "" {
+						role = srv.visible[i].OwnRole
+					}
 				}
 			}
 			reply(map[string]any{"id": space, "ownRole": cmp.Or(role, "none")})
+		case rest == "members" && r.Method == "GET":
+			reply(map[string]any{"members": []map[string]any{{"identity": "me", "permission": "owner", "status": "active"}}})
 		case rest == "bundles" && r.Method == "GET":
 			bundles := []map[string]any{}
 			if srv.synced[space] && !srv.bare[space] {

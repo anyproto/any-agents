@@ -115,6 +115,16 @@ func (*antigravityTool) ParseHookInput(r io.Reader) *hookInput {
 		childID = in.ConversationId
 	}
 
+	// agy can occasionally send PreInvocation with the previous turn's
+	// lastUserInput after that message already has a MODEL reply in the
+	// transcript. Skip prompt recall when the tail shows it was already answered.
+	skipPrompt := in.InvocationNum > 0
+	if !skipPrompt && !subagent && in.HookEventName == "PreInvocation" && prompt != "" && in.TranscriptPath != "" {
+		if antigravityPromptAlreadyAnswered(in.TranscriptPath, prompt) {
+			skipPrompt = true
+		}
+	}
+
 	return &hookInput{
 		SessionId:      sessionID,
 		ChildId:        childID,
@@ -129,10 +139,79 @@ func (*antigravityTool) ParseHookInput(r io.Reader) *hookInput {
 		// incrementing executionNum (0 -> 1 -> ...); check both so Stop holds
 		// at most once per turn.
 		StopHookActive: in.ContinuationActive || in.ExecutionNum > 0,
-		SkipPrompt:     in.InvocationNum > 0,
+		SkipPrompt:     skipPrompt,
 		FullyIdle:      fullyIdle,
 		Subagent:       subagent,
 	}
+}
+
+func antigravityExtractUserRequest(content string) string {
+	const startTag = "<USER_REQUEST>"
+	const endTag = "</USER_REQUEST>"
+	if i := strings.Index(content, startTag); i >= 0 {
+		rest := content[i+len(startTag):]
+		if j := strings.Index(rest, endTag); j >= 0 {
+			return strings.TrimSpace(rest[:j])
+		}
+	}
+	return strings.TrimSpace(content)
+}
+
+func antigravityPromptAlreadyAnswered(transcriptPath, prompt string) bool {
+	want := strings.TrimSpace(prompt)
+	if want == "" {
+		return false
+	}
+	f, err := os.Open(transcriptPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return false
+	}
+	const tailLimit = 64 << 10
+	offset := int64(0)
+	if fi.Size() > tailLimit {
+		offset = fi.Size() - tailLimit
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return false
+		}
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(string(b), "\n")
+	if offset > 0 && len(lines) > 0 {
+		lines = lines[1:] // drop possibly truncated first line
+	}
+	lastUserText := ""
+	answeredAfterLastUser := false
+	for _, raw := range lines {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		var step struct {
+			Source  string `json:"source"`
+			Type    string `json:"type"`
+			Content string `json:"content"`
+		}
+		if json.Unmarshal([]byte(raw), &step) != nil {
+			continue
+		}
+		if step.Type == "USER_INPUT" && step.Source == "USER_EXPLICIT" {
+			lastUserText = antigravityExtractUserRequest(step.Content)
+			answeredAfterLastUser = false
+		} else if lastUserText != "" && step.Source == "MODEL" {
+			answeredAfterLastUser = true
+		}
+	}
+	return lastUserText != "" && answeredAfterLastUser && lastUserText == want
 }
 
 func firstArgString(args map[string]any, keys ...string) string {

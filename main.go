@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -11,7 +12,7 @@ import (
 
 const usage = `any-agents — shared context for coding agents, backed by any spaces
 
-  install [--tool claude|codex|antigravity|all] [--all] [--dry-run] [--keep-multimem] [--create-space] [--addr HOST:PORT]
+  install [--tool claude|codex|antigravity|all] [--all] [--dry-run] [--keep-multimem|--retire-multimem] [--create-space] [--addr HOST:PORT]
   uninstall [--tool claude|codex|antigravity|all] [--all] [--dry-run]   remove any-connect hooks/MCP and restore retired entries
   status | version             show state / versions
   pull [dir] [--allow-deletions]   mirror memories + config down     (session-start hook)
@@ -159,13 +160,14 @@ func cmdInstall(args []string) {
 		fs.String("tool", "", "install hooks and MCP for this harness (claude, codex, antigravity, or all)")
 		fs.Bool("all", false, "install for claude, codex, and antigravity")
 		fs.Bool("dry-run", false, "print the install plan and run preflight verification without modifying files")
-		fs.Bool("keep-multimem", false, "keep Multimem hooks/MCP/plugin/skill active instead of retiring them")
+		fs.Bool("keep-multimem", true, "keep Multimem hooks/MCP/plugin/skill active (default)")
+		fs.Bool("retire-multimem", false, "retire existing Multimem hooks/MCP/plugin/skill into a reversible receipt")
 		fs.Bool("create-space", false, "create the private space when this account does not have it yet")
 		fs.String("addr", "", "pin the any server's address (host:port) for every later call; auto returns to discovery")
 	})
 	selectedTools := resolveInstallTools(fs.Lookup("tool").Value.String(), fs.Lookup("all").Value.String() == "true")
 	dryRun := fs.Lookup("dry-run").Value.String() == "true"
-	keepMultimem := fs.Lookup("keep-multimem").Value.String() == "true"
+	keepMultimem := fs.Lookup("keep-multimem").Value.String() == "true" && fs.Lookup("retire-multimem").Value.String() != "true"
 	createSpace := fs.Lookup("create-space").Value.String() == "true"
 	addrFlag := fs.Lookup("addr").Value.String()
 
@@ -180,10 +182,9 @@ func cmdInstall(args []string) {
 }
 
 // installBinary copies the running executable to a stable location so
-// hooks keep working when the build tree moves.
-// When ANY_AGENTS_HOME is unset (real user home), installs ~/.local/bin/any-connect
-// and leaves ~/.local/bin/any-agents untouched for rollback.
-// When ANY_AGENTS_HOME is set (sandboxed tests), installs both bin/any-connect and bin/any-agents.
+// hooks keep working when the build tree moves. It installs both
+// any-connect and any-agents in the same bin dir, backing up any prior
+// differing any-agents binary once so uninstall can restore it cleanly.
 func installBinary() (string, error) {
 	self, err := os.Executable()
 	if err != nil {
@@ -192,11 +193,10 @@ func installBinary() (string, error) {
 	home, _ := os.UserHomeDir()
 	h := os.Getenv("ANY_AGENTS_HOME")
 	dst := filepath.Join(home, ".local", "bin", "any-connect")
-	var compatDst string
 	if h != "" {
 		dst = filepath.Join(h, "bin", "any-connect")
-		compatDst = filepath.Join(h, "bin", "any-agents")
 	}
+	compatDst := filepath.Join(filepath.Dir(dst), "any-agents")
 	data, err := os.ReadFile(self)
 	if err != nil {
 		return "", err
@@ -213,7 +213,18 @@ func installBinary() (string, error) {
 			return "", err
 		}
 	}
-	if compatDst != "" && self != compatDst {
+	if self != compatDst {
+		if prev, rerr := os.ReadFile(compatDst); rerr == nil && !bytes.Equal(prev, data) {
+			backup := filepath.Join(stateDir(), "retired", "bin", "any-agents")
+			if _, serr := os.Stat(backup); os.IsNotExist(serr) {
+				if err := os.MkdirAll(filepath.Dir(backup), 0o700); err != nil {
+					return "", err
+				}
+				if err := os.WriteFile(backup, prev, 0o755); err != nil {
+					return "", err
+				}
+			}
+		}
 		tmp := compatDst + ".tmp"
 		if err := os.WriteFile(tmp, data, 0o755); err != nil {
 			return "", err
@@ -223,6 +234,30 @@ func installBinary() (string, error) {
 		}
 	}
 	return dst, nil
+}
+
+func restoreLegacyBinary() error {
+	backup := filepath.Join(stateDir(), "retired", "bin", "any-agents")
+	prev, err := os.ReadFile(backup)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dst := filepath.Join(filepath.Dir(plannedBinaryPath()), "any-agents")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, prev, 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	_ = os.Remove(backup)
+	return nil
 }
 
 func cmdStatus() {

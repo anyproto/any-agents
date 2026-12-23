@@ -498,24 +498,26 @@ func hookPrompt(tool Tool) {
 		checkout, checkoutErr = ResolveCanonicalRepo(in.Cwd, false)
 	}
 
-	// Build eligible recall spaces: private + confirmed project route + adopted solo Multimem vault.
+	// Build eligible recall spaces: private + confirmed project route + adopted solo Multimem vault
+	// + shared collab spaces with plain `.md` memories (memoriesOnly: no /history projection, no Docs/Tasks).
 	type recallSpaceTarget struct {
 		sp              *Space
 		confirmedRepoID string
 		soloVault       bool
+		memoriesOnly    bool
 	}
 	var targets []recallSpaceTarget
 	targetSeen := map[string]bool{}
 	preMeta := map[string]*prefetchedSpaceMeta{}
-	addTarget := func(sp *Space, repoID string, soloVault bool) {
+	addTarget := func(sp *Space, repoID string, soloVault, memoriesOnly bool) {
 		if sp == nil || !sp.ready() || targetSeen[sp.Id] || !spaceReadableBySeat(st, sp.Id) {
 			return
 		}
 		targetSeen[sp.Id] = true
-		targets = append(targets, recallSpaceTarget{sp: sp, confirmedRepoID: repoID, soloVault: soloVault})
+		targets = append(targets, recallSpaceTarget{sp: sp, confirmedRepoID: repoID, soloVault: soloVault, memoriesOnly: memoriesOnly})
 	}
 	var cwdRepoID, cwdDisplay string
-	addTarget(st.private(), "", false)
+	addTarget(st.private(), "", false, false)
 	if in.Cwd != "" && checkoutErr == nil {
 		if checkout.IsGit || checkout.CanonicalID != "" {
 			cwdRepoID, cwdDisplay = checkout.CanonicalID, checkout.DisplayName
@@ -528,7 +530,7 @@ func hookPrompt(tool Tool) {
 				hasBindings = true
 			}
 			if rerr == nil && route != nil && route.Space != nil {
-				addTarget(route.Space, route.CanonicalRepoID, false)
+				addTarget(route.Space, route.CanonicalRepoID, false, false)
 			}
 		}
 	}
@@ -544,7 +546,7 @@ func hookPrompt(tool Tool) {
 				preMeta[sc.sp.Id] = &prefetchedSpaceMeta{info: sc.info, members: sc.members}
 			}
 			if sc.isSolo && !targetSeen[sc.sp.Id] {
-				addTarget(sc.sp, cwdRepoID, true)
+				addTarget(sc.sp, cwdRepoID, true, false)
 			}
 		}
 	} else {
@@ -555,16 +557,28 @@ func hookPrompt(tool Tool) {
 					preMeta[cs.Id] = &prefetchedSpaceMeta{info: info, members: members}
 				}
 				if ok {
-					addTarget(cs, cwdRepoID, true)
+					addTarget(cs, cwdRepoID, true, false)
 				}
 			}
 		}
 	}
+	// Shared collab spaces with plain `.md` memories recall out of the box after `space add`
+	// (no `bind` or `/history` projection needed; strictly appRoot `memories` only).
+	if eligiblePrompt {
+		for _, cs := range collabs {
+			if !targetSeen[cs.Id] && cs.ready() && spaceReadableBySeat(st, cs.Id) && cs.coll(dsMemories) != "" {
+				addTarget(cs, "", false, true)
+			}
+		}
+	}
 
-	// Project target spaces plus any space referenced in conv.Shown (for withdrawal checks).
+	// Project target spaces (skipping memoriesOnly targets) plus any space referenced in conv.Shown.
 	var projSpaces []*Space
 	projSeen := map[string]bool{}
 	for _, t := range targets {
+		if t.memoriesOnly {
+			continue
+		}
 		if !projSeen[t.sp.Id] {
 			projSeen[t.sp.Id] = true
 			projSpaces = append(projSpaces, t.sp)
@@ -616,6 +630,9 @@ func hookPrompt(tool Tool) {
 			if eligiblePrompt && perr == nil && !ld {
 				idxs := make(map[string]*pureengine.RecallCorpusIndex, len(targets))
 				for _, tgt := range targets {
+					if tgt.memoriesOnly {
+						continue
+					}
 					idx := pureengine.BuildRecallCorpusIndex(tgt.sp.Id, &d, isPortableDecision, isPortableLearning)
 					if idx.Count() > 0 {
 						idx = idx.WithPrompts(questions...)
@@ -634,11 +651,16 @@ func hookPrompt(tool Tool) {
 			for _, tgt := range targets {
 				l := &lookup{question: q, target: tgt}
 				lookups = append(lookups, l)
+				vecLim, ftsLim := 50, 20
+				if tgt.sp.coll(dsMemories) != "" {
+					// Give appRoot memories headroom past dsConfig skill files on the same object.
+					vecLim, ftsLim = 60, 50
+				}
 				wg.Add(1)
-				go func() {
+				go func(vecLim, ftsLim int) {
 					defer wg.Done()
-					l.vector, l.fts = searchLegs(c, tgt.sp.Id, normQ, 50, 20, recallCollectionFilter(tgt.sp))
-				}()
+					l.vector, l.fts = searchLegs(c, tgt.sp.Id, normQ, vecLim, ftsLim, recallTargetFilter(tgt.sp, tgt.memoriesOnly))
+				}(vecLim, ftsLim)
 			}
 		}
 		bumpStat("ragPrompts", 1)
@@ -1071,6 +1093,151 @@ func ragFloor(res *SearchResult) (float64, bool) {
 	return minScore, true
 }
 
+// evalRecallTarget describes one space passed into runHookRecall from eval.go.
+type evalRecallTarget struct {
+	sp              *Space
+	confirmedRepoID string
+	soloVault       bool
+	memoriesOnly    bool
+}
+
+// evalRecallResult captures the exact outputs of the hook prompt recall pipeline.
+type evalRecallResult struct {
+	eligible   bool
+	partial    bool
+	chosen     []promptDelivery
+	titles     []promptDelivery
+	allFused   []promptHit
+	notHybrid  int
+	floorsUsed map[float64]int
+}
+
+// runHookRecall executes the exact hook search -> fuse -> rank -> deliver pipeline
+// over target spaces using a caller-supplied projection and index snapshot.
+func runHookRecall(c *Client, prompt, cwdDisplay string, legacyScope string, targets []evalRecallTarget, minScoreOverride float64, derived *pureengine.DerivedState, recallIdxBySpace map[string]*pureengine.RecallCorpusIndex, seen map[string]bool) evalRecallResult {
+	out := evalRecallResult{floorsUsed: map[float64]int{}}
+	if !pureengine.IsEligibleRecallPrompt(prompt) {
+		return out
+	}
+	out.eligible = true
+	questions := promptQuestions(prompt)
+	type lookup struct {
+		question           string
+		target             evalRecallTarget
+		vector, fts, fused *SearchResult
+	}
+	var lookups []*lookup
+	var wg sync.WaitGroup
+	for _, q := range questions {
+		normQ := pureengine.PromptSearchQuery(q)
+		for _, tgt := range targets {
+			l := &lookup{question: q, target: tgt}
+			lookups = append(lookups, l)
+			vecLim, ftsLim := 50, 20
+			if tgt.sp.coll(dsMemories) != "" {
+				vecLim, ftsLim = 60, 50
+			}
+			wg.Add(1)
+			go func(vecLim, ftsLim int) {
+				defer wg.Done()
+				l.vector, l.fts = searchLegs(c, tgt.sp.Id, normQ, vecLim, ftsLim, recallTargetFilter(tgt.sp, tgt.memoriesOnly))
+			}(vecLim, ftsLim)
+		}
+	}
+	wg.Wait()
+	for _, l := range lookups {
+		if emptySearchFilter(l.vector, l.fts) && !hasProjectedSearchObjects(derived, l.target.sp.Id, nil) {
+			continue
+		}
+		l.fused = fuseVectorAndFTS(l.vector, l.fts)
+		if l.fused == nil {
+			out.partial = true
+			return out
+		}
+		for _, h := range l.fused.Hits {
+			out.allFused = append(out.allFused, promptHit{sp: l.target.sp, h: h})
+		}
+		if l.vector.Mode != searchModeVector {
+			l.vector = nil
+		}
+	}
+	var picked, related []promptHit
+	for _, l := range lookups {
+		if l.fused == nil {
+			continue
+		}
+		floor, ok := ragFloor(l.fused)
+		if !ok {
+			out.notHybrid++
+			continue
+		}
+		if minScoreOverride >= 0 {
+			floor = minScoreOverride
+		}
+		out.floorsUsed[floor]++
+		tgt := l.target
+		scope := ""
+		if mem := tgt.sp.coll(dsMemories); mem != "" {
+			for _, h := range l.fused.Hits {
+				if h.Dataset == mem {
+					scope = legacyScope
+					break
+				}
+			}
+		}
+		hits, near, _ := recallPickWithRelated(c, tgt.sp, scope, tgt.confirmedRepoID, cwdDisplay, l.question, tgt.soloVault, l.fused.Hits, floor, seen, 6, derived, recallIdxBySpace[tgt.sp.Id], l.vector)
+		for _, h := range hits {
+			picked = append(picked, promptHit{sp: tgt.sp, h: h, evidence: l.vector != nil, question: l.question})
+		}
+		for _, h := range near {
+			related = append(related, promptHit{sp: tgt.sp, h: h, question: l.question, related: true})
+		}
+	}
+	if len(picked)+len(related) == 0 {
+		return out
+	}
+	priority := func(p promptHit) float64 {
+		if isDecisionHit(p.sp.Id, p.h, derived) {
+			return p.h.Score + 0.05
+		}
+		return p.h.Score
+	}
+	for _, hits := range [][]promptHit{picked, related} {
+		sort.SliceStable(hits, func(i, j int) bool {
+			a, b := hits[i], hits[j]
+			if x, y := priority(a), priority(b); x != y {
+				return x > y
+			}
+			if a.sp.Id != b.sp.Id {
+				return a.sp.Id < b.sp.Id
+			}
+			return lessSearchHit(a.h, b.h)
+		})
+	}
+	picked = prioritizeQuestions(append(picked, related...), questions, derived, recallIdxBySpace)
+	chosen, _ := promptPassagesFor(picked, derived, recallIdxBySpace, seen, prompt)
+	titles := relatedTitles(picked, chosen, derived, seen, prompt)
+	if len(chosen) > 0 && len(titles) > maxAnsweredTitles {
+		titles = titles[:maxAnsweredTitles]
+	}
+	out.chosen = chosen
+	out.titles = titles
+	return out
+}
+
+func recallTargetFilter(sp *Space, memoriesOnly bool) map[string]any {
+	if memoriesOnly {
+		if sp == nil || sp.coll(dsMemories) == "" {
+			return nil
+		}
+		if appID := sp.owner("app"); appID != "" {
+			return map[string]any{"id": appID}
+		}
+		return nil
+	}
+	return recallCollectionFilter(sp)
+}
+
 func recallCollectionFilter(sp *Space) map[string]any {
 	if sp == nil {
 		return nil
@@ -1082,15 +1249,25 @@ func recallCollectionFilter(sp *Space) map[string]any {
 	if id := sp.owner("learning"); id != "" {
 		colls = append(colls, id)
 	}
+	// Plain `.md` memories live as dataset records ON the appRoot object itself
+	// (id == appRoot), not as objects belonging to an appRoot collection.
+	appID := ""
 	if sp.coll(dsMemories) != "" {
-		if id := sp.owner("app"); id != "" {
-			colls = append(colls, id)
-		}
+		appID = sp.owner("app")
 	}
-	if len(colls) == 0 {
+	switch {
+	case len(colls) > 0 && appID != "":
+		return map[string]any{"$or": []map[string]any{
+			{"any.collections": map[string]any{"$in": colls}},
+			{"id": appID},
+		}}
+	case len(colls) > 0:
+		return map[string]any{"any.collections": map[string]any{"$in": colls}}
+	case appID != "":
+		return map[string]any{"id": appID}
+	default:
 		return nil
 	}
-	return map[string]any{"any.collections": map[string]any{"$in": colls}}
 }
 
 func isDecisionHit(spaceID string, h SearchHit, derived *pureengine.DerivedState) bool {
@@ -1215,6 +1392,36 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 	// small spaces whenever raw vector cosine hits are available (so 1-item spaces cannot
 	// false-positive on rank-normalized hybrid score 1.0).
 	hasVectorEvidence := vector != nil && vector.Mode == searchModeVector && vector.VectorStatus == "used"
+	memVecCos := map[string]float64{}
+	var memTop1ID string
+	var memTop1Cos, memTop2Cos float64
+	if hasVectorEvidence && memColl != "" {
+		for _, vh := range vector.Hits {
+			if vh.Dataset == memColl && vh.Score > memVecCos[vh.RecordId] {
+				memVecCos[vh.RecordId] = vh.Score
+			}
+		}
+		for id, sc := range memVecCos {
+			if sc > memTop1Cos {
+				memTop2Cos = memTop1Cos
+				memTop1Cos = sc
+				memTop1ID = id
+			} else if sc > memTop2Cos {
+				memTop2Cos = sc
+			}
+		}
+	}
+	memAllowed := func(h SearchHit) bool {
+		if !hasVectorEvidence {
+			return h.Score >= minScore
+		}
+		ru := memTop1Cos
+		if h.RecordId == memTop1ID {
+			ru = memTop2Cos
+		}
+		_, ok := pureengine.ScoreMemoryCandidate(prompt, h.RecordId, h.Data, memVecCos[h.RecordId], ru, true, h.bothLegs, minScore)
+		return ok
+	}
 	if prompt != "" && derived != nil {
 		idx := prebuiltIdx
 		if idx == nil {
@@ -1231,10 +1438,13 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 				}
 				if memColl != "" && h.Dataset == memColl {
 					if seen != nil && seen[h.Dataset+"/"+h.RecordId] {
-						answered = answered || h.Score >= minScore
+						answered = answered || memAllowed(h)
 						continue
 					}
-					if h.Score < minScore || strings.HasPrefix(strings.TrimSpace(h.Data), retractedTitle) {
+					if strings.HasPrefix(strings.TrimSpace(h.Data), retractedTitle) {
+						continue
+					}
+					if !memAllowed(h) {
 						continue
 					}
 					if !memoryTravels(c, sp, h, scope) {
@@ -1416,7 +1626,7 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 
 	for _, h := range hits {
 		if h.Dataset != "prop" && h.Dataset != "editor_blocks" && seen[h.Dataset+"/"+h.RecordId] {
-			answered = answered || (memColl != "" && h.Dataset == memColl && h.Score >= minScore)
+			answered = answered || (memColl != "" && h.Dataset == memColl && memAllowed(h))
 			continue
 		}
 		if h.ObjectId == appOwner && h.Dataset == "editor_blocks" {
@@ -1426,10 +1636,10 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 		case cfgColl != "" && h.Dataset == cfgColl, fbColl != "" && h.Dataset == fbColl:
 			continue
 		case memColl != "" && h.Dataset == memColl:
-			if h.Score < minScore {
+			if strings.HasPrefix(strings.TrimSpace(h.Data), retractedTitle) {
 				continue
 			}
-			if strings.HasPrefix(strings.TrimSpace(h.Data), retractedTitle) {
+			if !memAllowed(h) {
 				continue
 			}
 			if !memoryTravels(c, sp, h, scope) {

@@ -24,7 +24,7 @@ const (
 	multimemAntigravityMark = ".multimem-registration"
 )
 
-var tomlSectionHeaderRe = regexp.MustCompile(`^\[([^\[\]]+)\]\s*$`)
+var tomlSectionHeaderRe = regexp.MustCompile(`^\[([^\[\]]+)\]\s*(?:#.*)?$`)
 
 type installOptions struct {
 	DryRun       bool
@@ -1182,12 +1182,17 @@ func runConnectUninstall(selected []Tool, dryRun bool) error {
 		if pluginDir == "" {
 			pluginDir = filepath.Join((&antigravityTool{}).Home(), "plugins", "any-connect")
 		}
-		fmt.Printf("  antigravity plugin <- remove %s\n", pluginDir)
+		fmt.Printf("  antigravity plugin <- remove managed files in %s\n", pluginDir)
 		if !dryRun {
 			if _, err := os.Stat(filepath.Join(pluginDir, connectAntigravityMark)); err == nil {
-				if err := os.RemoveAll(pluginDir); err != nil {
-					return err
+				for _, name := range []string{"plugin.json", "hooks.json", "mcp_config.json", connectAntigravityMark} {
+					p := filepath.Join(pluginDir, name)
+					if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+						return rerr
+					}
 				}
+				// Remove pluginDir only if empty so user-added files are preserved.
+				_ = os.Remove(pluginDir)
 			}
 		}
 		if mv := receipt.Antigravity.RetiredPluginDir; mv != nil {
@@ -1219,6 +1224,11 @@ func runConnectUninstall(selected []Tool, dryRun bool) error {
 	}
 
 	if !dryRun {
+		if len(names) == 3 || (receipt.Claude.HooksPath == "" && receipt.Codex.HooksPath == "" && receipt.Antigravity.PluginDir == "") {
+			if err := restoreLegacyBinary(); err != nil {
+				return err
+			}
+		}
 		if err := saveInstallReceipt(receipt); err != nil {
 			return err
 		}

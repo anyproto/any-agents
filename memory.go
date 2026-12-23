@@ -180,8 +180,18 @@ type shareItem struct {
 // some of them reached the space. Only a confirmed item is moved, every
 // other one keeps its private copy.
 func shareMemories(c *Client, st *State, cwd, scope string, sp *Space, items []shareItem, records []UpsertRecord, move bool) error {
+	seenID := map[string]string{}
+	for _, it := range items {
+		id := it.item.Id()
+		if prev, dup := seenID[id]; dup {
+			return fmt.Errorf("duplicate memory id %q from %s and %s — rename one or set distinct frontmatter name before sharing", id, prev, it.path)
+		}
+		seenID[id] = it.path
+	}
 	res, _ := c.Upsert(sp.Id, sp.owner("app"), sp.coll(dsMemories), records)
+	rejected := map[string]bool{}
 	for _, rej := range res.Rejections {
+		rejected[rej.Id] = true
 		hint := ""
 		if strings.Contains(rej.Reason, "author") {
 			hint = " — a memory with this slug was published by another member"
@@ -191,7 +201,7 @@ func shareMemories(c *Client, st *State, cwd, scope string, sp *Space, items []s
 	var ok []shareItem
 	for _, it := range items {
 		id := it.item.Id()
-		if res.Stored[id] {
+		if res.Stored[id] && !rejected[id] && res.Unconfirmed[id] == nil {
 			ok = append(ok, it)
 		} else if res.Unconfirmed[id] != nil {
 			fmt.Fprintf(os.Stderr, "any-agents: %s: %s\n", id, res.problem(id))
