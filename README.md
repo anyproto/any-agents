@@ -343,9 +343,12 @@ pull-request link found in the body.
 Mirrors the tool's per-project memory files (Claude Code:
 `~/.claude/projects/<slug>/memory/*.md`) into the `memories` records,
 keyed `<repo>:<slug>` so worktrees and clones of one repo share memory;
-`MEMORY.md` is regenerated from the synced set. Record ids are the
-idempotency key; identical pushes are no-ops. Per-scope fingerprints
-under `~/.any-agents/sync/` decide who wins: remote over a
+`MEMORY.md` is regenerated from the synced set and stays within what
+Claude Code loads (200 lines, 25KB): a larger index drops the links and
+cuts descriptions, never those of `user` and `feedback` memories, then
+leaves out the least recently updated entries and says how many. Record
+ids are the idempotency key; identical pushes are no-ops. Per-scope
+fingerprints under `~/.any-agents/sync/` decide who wins: remote over a
 locally-unchanged file, a locally-changed file until pushed, newest on a
 two-sided conflict (the loser is kept as `.conflict`). Deletes propagate
 both ways, except that a side that lost most of its records is treated

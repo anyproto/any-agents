@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -8,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -21,6 +22,9 @@ type MemItem struct {
 	Title string
 	Body  string
 	Links []string
+	// UpdatedAt is when the record, or a file not pushed yet, last
+	// changed, in unix seconds.
+	UpdatedAt float64
 }
 
 func (m *MemItem) Id() string { return m.Scope + ":" + m.Slug }
@@ -29,8 +33,9 @@ var (
 	slugOK      = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 	slugBad     = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 	fmSplit     = regexp.MustCompile(`(?s)^---\n(.*?)\n---\n?(.*)$`)
-	fmName      = regexp.MustCompile(`(?m)^name:\s*(.+)$`)
-	fmDesc      = regexp.MustCompile(`(?m)^description:\s*(.+)$`)
+	fmName      = regexp.MustCompile(`(?m)^name:[ \t]*(.+)$`)
+	fmDesc      = regexp.MustCompile(`(?m)^description:[ \t]*(.*(?:\n(?:[ \t]+.*)?)*)`)
+	fmBlock     = regexp.MustCompile(`^[>|][-+0-9]*[ \t]*(?:\n|$)`)
 	fmKind      = regexp.MustCompile(`(?m)^\s*type:\s*(.+)$`)
 	linkPattern = regexp.MustCompile(`\[\[([^\]]+)\]\]`)
 )
@@ -69,11 +74,7 @@ func parseMemFile(path, scope string) (*MemItem, error) {
 	} else {
 		item.Slug = slugify(strings.TrimSuffix(filepath.Base(path), ".md"))
 	}
-	if d := fmDesc.FindStringSubmatch(fm); d != nil {
-		item.Title = strings.TrimSpace(d[1])
-	} else {
-		item.Title = item.Slug
-	}
+	item.Title = cmp.Or(fmDescription(fm), item.Slug)
 	if k := fmKind.FindStringSubmatch(fm); k != nil {
 		item.Kind = strings.TrimSpace(k[1])
 	}
@@ -85,8 +86,31 @@ func parseMemFile(path, scope string) (*MemItem, error) {
 			item.Links = append(item.Links, l[1])
 		}
 	}
-	sort.Strings(item.Links)
+	slices.Sort(item.Links)
+	if fi, err := os.Stat(path); err == nil {
+		item.UpdatedAt = float64(fi.ModTime().Unix())
+	}
 	return item, nil
+}
+
+// fmDescription reads the description out of frontmatter as one line,
+// joining a value continued on indented lines. "" when it has none.
+func fmDescription(fm string) string {
+	d := fmDesc.FindStringSubmatch(fm)
+	if d == nil {
+		return ""
+	}
+	return foldLines(fmBlock.ReplaceAllString(d[1], ""))
+}
+
+// foldLines puts text on one line. Text already on one line keeps its
+// inner spacing, so its content hash does not change.
+func foldLines(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // renderMemFile is the canonical on-disk form; hashing runs over this
@@ -101,9 +125,12 @@ func contentHash(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// memItemFromRecord reads a memory record. The title is another client's
+// free text: on one line it cannot add frontmatter or index entries.
 func memItemFromRecord(r map[string]any) *MemItem {
 	str := func(k string) string { s, _ := r[k].(string); return s }
-	m := &MemItem{Scope: str("scope"), Slug: str("slug"), Kind: str("kind"), Title: str("title"), Body: str("body")}
+	m := &MemItem{Scope: str("scope"), Slug: str("slug"), Kind: str("kind"), Title: foldLines(str("title")), Body: str("body"),
+		UpdatedAt: recordFloat(r, "updatedAt")}
 	if arr, ok := r["links"].([]any); ok {
 		for _, v := range arr {
 			if s, ok := v.(string); ok {
@@ -224,8 +251,6 @@ func canonicalPath(p string) string {
 	return p
 }
 
-var kindOrder = map[string]int{"user": 0, "feedback": 1, "project": 2, "reference": 3}
-
 // SharedSet is one collab space's memories for a project: the space's
 // dir under memory/shared/ and the items.
 type SharedSet struct {
@@ -239,46 +264,4 @@ type SharedSet struct {
 func renderSharedMemFile(m *MemItem, space string) string {
 	return fmt.Sprintf("---\nname: %s\ndescription: %s\nmetadata:\n  type: %s\n  shared: %s\n---\n\n%s\n",
 		m.Slug, m.Title, m.Kind, space, strings.TrimSpace(m.Body))
-}
-
-// renderMemoryIndex regenerates MEMORY.md from the synced set and the
-// shared sets.
-func renderMemoryIndex(items []*MemItem, files map[string]string, shared []SharedSet) string {
-	sorted := append([]*MemItem(nil), items...)
-	sort.Slice(sorted, func(i, j int) bool {
-		a, b := sorted[i], sorted[j]
-		ka, kb := 9, 9
-		if v, ok := kindOrder[a.Kind]; ok {
-			ka = v
-		}
-		if v, ok := kindOrder[b.Kind]; ok {
-			kb = v
-		}
-		if ka != kb {
-			return ka < kb
-		}
-		return a.Slug < b.Slug
-	})
-	var b strings.Builder
-	b.WriteString("# Memory index\n\n")
-	for _, m := range sorted {
-		file := files[m.Id()]
-		if file == "" {
-			file = m.Slug + ".md"
-		}
-		fmt.Fprintf(&b, "- [%s](%s) — %s\n", m.Slug, file, m.Title)
-	}
-	for _, ss := range shared {
-		if len(ss.Items) == 0 {
-			continue
-		}
-		fmt.Fprintf(&b, "\n## Shared by %s (your own entries are editable and sync on push; other members' are read-only)\n\n", ss.Space)
-		sorted := append([]*MemItem(nil), ss.Items...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Slug < sorted[j].Slug })
-		for _, m := range sorted {
-			file := safeFile(m.Slug)
-			fmt.Fprintf(&b, "- [%s](shared/%s/%s) — %s\n", strings.TrimSuffix(file, ".md"), ss.Dir, file, m.Title)
-		}
-	}
-	return b.String()
 }
