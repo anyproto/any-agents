@@ -147,8 +147,10 @@ func sessionStart(c *Client, st *State, tool Tool, sessionId, cwd, source string
 }
 
 // readMemoryIndex loads MEMORY.md for harnesses that do not inject a
-// project memory index natively, capping size to keep startup context bounded.
+// project memory index natively. It keeps startup context bounded: the
+// entries past the limit are counted, not shown.
 func readMemoryIndex(memDir string) string {
+	const maxBytes, noteBytes = 8192, 100
 	b, err := os.ReadFile(filepath.Join(memDir, "MEMORY.md"))
 	if err != nil {
 		return ""
@@ -157,15 +159,12 @@ func readMemoryIndex(memDir string) string {
 	if !strings.Contains(s, "\n- ") {
 		return ""
 	}
-	lines := strings.Split(s, "\n")
-	if len(lines) > 200 {
-		lines = append(lines[:200], "… (truncated; read MEMORY.md for the full list)")
+	if len(s) <= maxBytes {
+		return s
 	}
-	out := strings.Join(lines, "\n")
-	if len(out) > 8192 {
-		out = trunc(out, 8192)
-	}
-	return out
+	end := strings.LastIndexByte(s[:maxBytes-noteBytes], '\n')
+	return fmt.Sprintf("%s\n\n(%d more entries are not shown; read MEMORY.md for them.)",
+		s[:end], strings.Count(s[end:], "\n- "))
 }
 
 // --- terminal and collabs ---
