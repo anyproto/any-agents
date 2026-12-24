@@ -155,7 +155,11 @@ func sessionStart(c *Client, st *State, tool Tool, sessionId, cwd, source string
 	b.WriteString("Tools: `any-connect search|record|read|context`; `any-agents doc|task|plan|collab|feedback`.\n")
 	switch tool.Name() {
 	case "codex":
-		fmt.Fprintf(&b, "Project memory files: %s (MEMORY.md lists the mirrored entries).\n", tool.MemoryDir(cwd))
+		memDir := tool.MemoryDir(cwd)
+		fmt.Fprintf(&b, "Project memory files: %s (MEMORY.md lists the mirrored entries).\n", memDir)
+		if idx := readMemoryIndex(memDir); idx != "" {
+			fmt.Fprintf(&b, "\n%s\n", idx)
+		}
 	case "antigravity":
 		memDir := tool.MemoryDir(cwd)
 		fmt.Fprintf(&b, "Project memory files: %s (save durable project, user or feedback memories here as .md files with frontmatter; MEMORY.md is regenerated automatically).\n", memDir)
@@ -182,8 +186,8 @@ func readMemoryIndex(memDir string) string {
 		lines = append(lines[:200], "… (truncated; read MEMORY.md for the full list)")
 	}
 	out := strings.Join(lines, "\n")
-	if len(out) > 8192 {
-		out = trunc(out, 8192)
+	if len(out) > 24576 {
+		out = trunc(out, 24576)
 	}
 	return out
 }

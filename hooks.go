@@ -392,7 +392,7 @@ func hookPrompt(tool Tool) {
 	if err := syncSessionTerminal(c, st, in.SessionId); err != nil {
 		recordErrorStat("session terminal", err)
 	}
-	prompt := strings.TrimSpace(in.Prompt)
+	prompt := pureengine.StripRecallHarnessWrappers(in.Prompt)
 	notice := ""
 
 	// Connect prompt-time applicability check:
@@ -875,6 +875,14 @@ func unreadCollabNotice(c *Client, st *State, sessionId string) string {
 	if sessionId != "" && !hasAnyEngagedCollab(sessionId) {
 		return ""
 	}
+	// Bound collab polling so slow collab queries cannot stall prompt recall.
+	shortC := *c
+	if c.hc != nil {
+		hcCopy := *c.hc
+		hcCopy.Timeout = 2 * time.Second
+		shortC.hc = &hcCopy
+	}
+	c = &shortC
 	var items []string
 	for _, sp := range st.collabs() {
 		if !sp.ready() || !sp.has("collab") {
@@ -1116,6 +1124,7 @@ type evalRecallResult struct {
 // over target spaces using a caller-supplied projection and index snapshot.
 func runHookRecall(c *Client, prompt, cwdDisplay string, legacyScope string, targets []evalRecallTarget, minScoreOverride float64, derived *pureengine.DerivedState, recallIdxBySpace map[string]*pureengine.RecallCorpusIndex, seen map[string]bool) evalRecallResult {
 	out := evalRecallResult{floorsUsed: map[float64]int{}}
+	prompt = pureengine.StripRecallHarnessWrappers(prompt)
 	if !pureengine.IsEligibleRecallPrompt(prompt) {
 		return out
 	}
@@ -1411,16 +1420,121 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 			}
 		}
 	}
-	memAllowed := func(h SearchHit) bool {
+	memScore := func(h SearchHit) (float64, bool) {
 		if !hasVectorEvidence {
-			return h.Score >= minScore
+			return h.Score, h.Score >= minScore
 		}
 		ru := memTop1Cos
 		if h.RecordId == memTop1ID {
 			ru = memTop2Cos
 		}
-		_, ok := pureengine.ScoreMemoryCandidate(prompt, h.RecordId, h.Data, memVecCos[h.RecordId], ru, true, h.bothLegs, minScore)
-		return ok
+		return pureengine.ScoreMemoryCandidate(prompt, h.RecordId, h.Data, memVecCos[h.RecordId], ru, true, h.bothLegs, minScore)
+	}
+	collectMem := func(raw []SearchHit) ([]SearchHit, bool) {
+		if memColl == "" {
+			return nil, false
+		}
+		type memCand struct {
+			h       SearchHit
+			inScope bool
+			vecCos  float64
+		}
+		var cands []memCand
+		var crossIDs []string
+		crossSeen := map[string]bool{}
+		sawAnswered := false
+		for _, h := range raw {
+			if h.Dataset != memColl {
+				continue
+			}
+			if strings.HasPrefix(strings.TrimSpace(h.Data), retractedTitle) {
+				continue
+			}
+			evScore, ok := memScore(h)
+			if !ok {
+				continue
+			}
+			if seen != nil && seen[h.Dataset+"/"+h.RecordId] {
+				sawAnswered = true
+				continue
+			}
+			h.Score = evScore
+			memScope, _, hasScope := strings.Cut(h.RecordId, ":")
+			inScope := !hasScope || scope == "" || memScope == scope || promptMentionsMemoryScope(prompt, memScope)
+			cands = append(cands, memCand{h: h, inScope: inScope, vecCos: memVecCos[h.RecordId]})
+			if !inScope && !crossSeen[h.RecordId] {
+				crossSeen[h.RecordId] = true
+				crossIDs = append(crossIDs, h.RecordId)
+			}
+		}
+		if len(cands) == 0 {
+			return nil, sawAnswered
+		}
+		metaByID := map[string]map[string]any{}
+		if len(crossIDs) > 0 && appOwner != "" {
+			rows, err := c.QueryRecords(sp.Id, appOwner, memColl, map[string]any{"id": map[string]any{"$in": crossIDs}}, nil, len(crossIDs))
+			if err == nil {
+				for _, r := range rows {
+					if id, _ := r["id"].(string); id != "" {
+						metaByID[id] = r
+					}
+				}
+			}
+		}
+		stIdentity := ""
+		if sp.st != nil {
+			stIdentity = sp.st.Identity
+		}
+		scale := minScore / 0.90
+		var accepted []memCand
+		bestInScope := 0.0
+		for _, mc := range cands {
+			if mc.inScope {
+				if mc.h.Score > bestInScope {
+					bestInScope = mc.h.Score
+				}
+				accepted = append(accepted, mc)
+				continue
+			}
+			row, hasRow := metaByID[mc.h.RecordId]
+			author, _ := row["author"].(string)
+			kind, _ := row["kind"].(string)
+			isOwn := sp.Kind != kindCollab || (stIdentity != "" && author == stIdentity)
+			if !isOwn {
+				// Teammate shared memories only auto-recall inside their repo or when named in the prompt.
+				continue
+			}
+			if hasVectorEvidence {
+				if mc.vecCos < 0.57 || mc.h.Score < (0.735*scale)+0.075 {
+					continue
+				}
+				portable := !hasRow || kind == "user" || kind == "feedback"
+				if !portable && (mc.vecCos < 0.67 || mc.h.Score < 0.90*scale) {
+					continue
+				}
+			} else if hasRow && kind != "user" && kind != "feedback" {
+				continue
+			}
+			accepted = append(accepted, mc)
+		}
+		var res []SearchHit
+		for _, mc := range accepted {
+			if !mc.inScope && bestInScope > 0 && mc.h.Score < bestInScope+0.04 {
+				continue
+			}
+			res = append(res, mc.h)
+		}
+		sort.SliceStable(res, func(i, j int) bool {
+			if res[i].Score != res[j].Score {
+				return res[i].Score > res[j].Score
+			}
+			return lessSearchHit(res[i], res[j])
+		})
+		return res, sawAnswered
+	}
+	memHits, memAnswered := collectMem(hits)
+	if memAnswered {
+		answered = true
 	}
 	if prompt != "" && derived != nil {
 		idx := prebuiltIdx
@@ -1437,23 +1551,6 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 					continue
 				}
 				if memColl != "" && h.Dataset == memColl {
-					if seen != nil && seen[h.Dataset+"/"+h.RecordId] {
-						answered = answered || memAllowed(h)
-						continue
-					}
-					if strings.HasPrefix(strings.TrimSpace(h.Data), retractedTitle) {
-						continue
-					}
-					if !memAllowed(h) {
-						continue
-					}
-					if !memoryTravels(c, sp, h, scope) {
-						continue
-					}
-					out = append(out, h)
-					if len(out) == cap {
-						return out, nil, answered
-					}
 					continue
 				}
 				if h.Dataset == "editor_blocks" || h.Dataset == "prop" {
@@ -1467,6 +1564,12 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 						Match:    h.Match,
 						BothLegs: h.bothLegs,
 					})
+				}
+			}
+			for _, mh := range memHits {
+				out = append(out, mh)
+				if len(out) == cap {
+					return out, nil, answered
 				}
 			}
 
@@ -1624,9 +1727,14 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 		}
 	}
 
+	for _, mh := range memHits {
+		out = append(out, mh)
+		if len(out) == cap {
+			return out, nil, answered
+		}
+	}
 	for _, h := range hits {
-		if h.Dataset != "prop" && h.Dataset != "editor_blocks" && seen[h.Dataset+"/"+h.RecordId] {
-			answered = answered || (memColl != "" && h.Dataset == memColl && memAllowed(h))
+		if h.Dataset != "prop" && h.Dataset != "editor_blocks" {
 			continue
 		}
 		if h.ObjectId == appOwner && h.Dataset == "editor_blocks" {
@@ -1635,16 +1743,6 @@ func recallPickWithRelated(c *Client, sp *Space, scope, confirmedRepoID, cwdDisp
 		switch {
 		case cfgColl != "" && h.Dataset == cfgColl, fbColl != "" && h.Dataset == fbColl:
 			continue
-		case memColl != "" && h.Dataset == memColl:
-			if strings.HasPrefix(strings.TrimSpace(h.Data), retractedTitle) {
-				continue
-			}
-			if !memAllowed(h) {
-				continue
-			}
-			if !memoryTravels(c, sp, h, scope) {
-				continue
-			}
 		case h.Dataset == "editor_blocks", h.Dataset == "prop":
 			if h.ObjectId == "" || derived == nil || seenObjs[h.ObjectId] {
 				continue
@@ -1804,6 +1902,38 @@ func recallPick(c *Client, sp *Space, scope string, hits []SearchHit, minScore f
 		}
 	}
 	return picked
+}
+
+func promptMentionsMemoryScope(prompt, memScope string) bool {
+	s := strings.ToLower(strings.TrimSpace(memScope))
+	if len(s) < 3 {
+		return false
+	}
+	if promptMentionsRepo(prompt, s) {
+		return true
+	}
+	// Avoid matching the generic English word "any" unless written as a repo slug ("any-...").
+	if s == "any" {
+		return false
+	}
+	p := strings.ToLower(prompt)
+	isWord := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+	}
+	for off := 0; ; {
+		i := strings.Index(p[off:], s)
+		if i < 0 {
+			return false
+		}
+		pos := off + i
+		leftOK := pos == 0 || !isWord(p[pos-1])
+		end := pos + len(s)
+		rightOK := end == len(p) || !isWord(p[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = pos + 1
+	}
 }
 
 // memoryTravels reports whether a memory hit applies in a session of

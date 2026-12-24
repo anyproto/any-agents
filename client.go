@@ -25,6 +25,7 @@ type Client struct {
 	base              string
 	hc                *http.Client
 	ensuredLocalColls *sync.Map // "scope|spaceId|name" -> struct{}{}
+	readOnly          bool
 }
 
 func NewClient() *Client {
@@ -77,7 +78,30 @@ func transient(err error) bool {
 		(ae.Status == 401 && ae.Code == "auth.required")
 }
 
+func isReadOnlyAllowedRequest(method, path string) bool {
+	if method == "GET" {
+		return true
+	}
+	if method != "POST" {
+		return false
+	}
+	switch {
+	case path == "/v1/local/get",
+		path == "/v1/local/query",
+		strings.HasSuffix(path, "/query"),
+		strings.HasSuffix(path, "/aggregate"),
+		strings.HasSuffix(path, "/search"),
+		strings.HasSuffix(path, "/history/diff"):
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) do(method, path string, in, out any) error {
+	if c.readOnly && !isReadOnlyAllowedRequest(method, path) {
+		return fmt.Errorf("read-only client blocked %s %s", method, path)
+	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -1015,6 +1039,9 @@ type localCollRef struct {
 }
 
 func (c *Client) LocalEnsureCollection(scope, spaceId, name string, indexes []map[string]any) error {
+	if c.readOnly {
+		return nil
+	}
 	cacheKey := scope + "|" + spaceId + "|" + name
 	if len(indexes) == 0 && c.ensuredLocalColls != nil {
 		if _, ok := c.ensuredLocalColls.Load(cacheKey); ok {
@@ -1071,7 +1098,7 @@ const (
 )
 
 func (c *Client) LocalUpsert(scope, spaceId, name string, docs []map[string]any) error {
-	if len(docs) == 0 {
+	if c.readOnly || len(docs) == 0 {
 		return nil
 	}
 	coll := localCollRef{Scope: scope, SpaceId: spaceId, Name: name}
@@ -1166,7 +1193,7 @@ func (c *Client) LocalQueryAll(scope, spaceId, name string, filter map[string]an
 }
 
 func (c *Client) LocalDelete(scope, spaceId, name string, ids []string) error {
-	if len(ids) == 0 {
+	if c.readOnly || len(ids) == 0 {
 		return nil
 	}
 	return c.do("POST", "/v1/local/delete", map[string]any{

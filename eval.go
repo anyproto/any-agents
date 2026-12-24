@@ -102,7 +102,14 @@ func cmdEval(args []string) {
 	verbose := fs.Bool("v", false, "print every query or diff, not just misses")
 	_ = fs.Parse(args)
 	c := NewClient()
-	st := mustSetup(c)
+	c.readOnly = true
+	st, err := loadState()
+	if err == nil {
+		err = ensureSetup(c, st, false)
+	}
+	if err != nil {
+		fatal(err)
+	}
 	evalSpaces, err := resolveEvalSpaces(st, *spaceFlagVal, *allSpaces)
 	if err != nil {
 		fatal(err)
@@ -140,7 +147,7 @@ func cmdEval(args []string) {
 			}
 		}
 		if len(projSpaces) > 0 {
-			d, _, perr := ProjectSpaces(c, st, ProjectOptions{Spaces: projSpaces})
+			d, _, perr := ProjectSpaces(c, st, ProjectOptions{Spaces: projSpaces, ReadOnly: true})
 			if perr != nil {
 				fatal(perr)
 			}
@@ -327,7 +334,11 @@ type transcriptEvalSession struct {
 	turns     []string
 }
 
-var evalSysReminderRe = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
+var (
+	evalSysReminderRe = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
+	evalTaskNotifRe   = regexp.MustCompile(`(?s)<(?:task|bash)-notification>.*?</(?:task|bash)-notification>`)
+	evalAgentMsgRe    = regexp.MustCompile(`(?s)<agent-message\b[^>]*>.*?</agent-message>`)
+)
 
 func cleanEvalUserText(t string) string {
 	s := strings.TrimSpace(t)
@@ -346,6 +357,12 @@ func cleanEvalUserText(t string) string {
 		"<send_user_message_question_reply>",
 		"This session is being continued from a previous conversation that ran out of context.",
 		"The following is the Codex agent history ",
+		"<task-notification>", "<bash-notification>", "<background-task",
+		"<SYSTEM_MESSAGE>", "[Message] timestamp=",
+		"Stop hook blocked termination:",
+		"The following is a <SYSTEM_MESSAGE>",
+		"Another Claude session sent a message:",
+		"<agent-message",
 	} {
 		if strings.HasPrefix(s, pref) {
 			return ""
@@ -353,6 +370,12 @@ func cleanEvalUserText(t string) string {
 	}
 	if strings.Contains(s, "<system-reminder>") {
 		s = strings.TrimSpace(evalSysReminderRe.ReplaceAllString(s, ""))
+	}
+	if strings.Contains(s, "-notification>") {
+		s = strings.TrimSpace(evalTaskNotifRe.ReplaceAllString(s, ""))
+	}
+	if strings.Contains(s, "<agent-message") {
+		s = strings.TrimSpace(evalAgentMsgRe.ReplaceAllString(s, ""))
 	}
 	if utf8.RuneCountInString(s) < 12 || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "!") {
 		return ""
@@ -491,21 +514,31 @@ func loadLocalTranscriptSessions(maxTurns int) []transcriptEvalSession {
 			}
 			var turns []string
 			cwd := ""
+			skipSession := false
 			sid := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 			readLines(path, func(raw []byte) {
+				if skipSession {
+					return
+				}
 				var o struct {
 					Type    string `json:"type"`
 					Payload struct {
-						Cwd       string          `json:"cwd"`
-						SessionID string          `json:"session_id"`
-						Role      string          `json:"role"`
-						Content   json.RawMessage `json:"content"`
+						Cwd        string          `json:"cwd"`
+						SessionID  string          `json:"session_id"`
+						Originator string          `json:"originator"`
+						Source     json.RawMessage `json:"source"`
+						Role       string          `json:"role"`
+						Content    json.RawMessage `json:"content"`
 					} `json:"payload"`
 				}
 				if json.Unmarshal(raw, &o) != nil {
 					return
 				}
 				if o.Type == "session_meta" {
+					if isSub, isNonInt := parseCodexSessionMetaLine(raw); isSub || isNonInt {
+						skipSession = true
+						return
+					}
 					if o.Payload.Cwd != "" {
 						cwd = o.Payload.Cwd
 					}
@@ -541,7 +574,7 @@ func loadLocalTranscriptSessions(maxTurns int) []transcriptEvalSession {
 					turns = append(turns, clean)
 				}
 			})
-			if len(turns) == 0 || cwd == "" {
+			if skipSession || len(turns) == 0 || cwd == "" {
 				continue
 			}
 			take := min(len(turns), min(12, limit-n))
@@ -632,7 +665,7 @@ func runTranscriptEval(c *Client, st *State, evalSpaces []*Space, maxTurns int, 
 	var derived pureengine.DerivedState
 	projStart := time.Now()
 	if len(projSpaces) > 0 {
-		d, _, err := ProjectSpaces(c, st, ProjectOptions{Spaces: projSpaces})
+		d, _, err := ProjectSpaces(c, st, ProjectOptions{Spaces: projSpaces, ReadOnly: true})
 		if err != nil {
 			fatal(err)
 		}

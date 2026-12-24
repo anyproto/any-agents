@@ -189,11 +189,61 @@ func ConceptualReferenceTier(prompt string) int {
 	return 0
 }
 
-// ExtractPrimaryPromptIntent strips pasted rubric tables or prose blobs after a short
-// meta-evaluation directive ("write why each of these far from 10: <table...>") when the
-// pasted body has no runtime error/traceback markers.
+var recallNotificationXMLRe = regexp.MustCompile(`(?s)<(?:task|bash)-notification>.*?</(?:task|bash)-notification>|<system-reminder>.*?</system-reminder>|<agent-message\b[^>]*>.*?</agent-message>|<multimem-memory>.*?</multimem-memory>`)
+
+var recallSkipPrefixes = []string{
+	"<send_user_message_question_reply>",
+	"This session is being continued from a previous conversation that ran out of context.",
+	"The following is the Codex agent history ",
+	"<task-notification>",
+	"<bash-notification>",
+	"<background-task",
+	"<SYSTEM_MESSAGE>",
+	"[Message] timestamp=",
+	"Stop hook blocked termination:",
+	"The following is a <SYSTEM_MESSAGE>",
+	"<local-command-",
+	"<command-name>",
+	"<turn_aborted>",
+	"Another Claude session sent a message:",
+	"<agent-message",
+}
+
+// StripRecallHarnessWrappers removes embedded harness XML wrapper blocks and rejects
+// automated/inter-agent wrapper messages (returning "") so search, ranking, and snippet
+// selection only ever operate on real user prompt text.
+func StripRecallHarnessWrappers(prompt string) string {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed == "" {
+		return ""
+	}
+	for _, prefix := range recallSkipPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return ""
+		}
+	}
+	if strings.Contains(trimmed, "-notification>") ||
+		strings.Contains(trimmed, "<system-reminder>") ||
+		strings.Contains(trimmed, "<agent-message") ||
+		strings.Contains(trimmed, "<multimem-memory>") {
+		trimmed = strings.TrimSpace(recallNotificationXMLRe.ReplaceAllString(trimmed, ""))
+	}
+	if trimmed == "" {
+		return ""
+	}
+	for _, prefix := range recallSkipPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+// ExtractPrimaryPromptIntent strips harness wrappers and pasted rubric tables or prose blobs
+// after a short meta-evaluation directive ("write why each of these far from 10: <table...>")
+// when the pasted body has no runtime error/traceback markers.
 func ExtractPrimaryPromptIntent(prompt string) string {
-	p := strings.TrimSpace(prompt)
+	p := StripRecallHarnessWrappers(prompt)
 	if p == "" {
 		return ""
 	}
@@ -732,19 +782,9 @@ var recallConversationalWords = map[string]bool{
 
 // IsEligibleRecallPrompt decides whether a prompt should trigger automatic recall.
 func IsEligibleRecallPrompt(prompt string) bool {
-	trimmed := strings.TrimSpace(prompt)
+	trimmed := StripRecallHarnessWrappers(prompt)
 	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "!") {
 		return false
-	}
-	// Skip internal harness compaction, question-reply, and approval-assessor wrappers.
-	for _, prefix := range []string{
-		"<send_user_message_question_reply>",
-		"This session is being continued from a previous conversation that ran out of context.",
-		"The following is the Codex agent history ",
-	} {
-		if strings.HasPrefix(trimmed, prefix) {
-			return false
-		}
 	}
 	p := ExtractPrimaryPromptIntent(trimmed)
 	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "!") {
@@ -1392,13 +1432,49 @@ func workItemRefs(prompt string) []string {
 	return sortCompact(out)
 }
 
+var (
+	recallMultilingualTextbookRe = regexp.MustCompile(`(?i)(?:^\s*(?:в\s+ч[её]м\s+разниц|чем\s+отлича|как\s+работает\s+(?:режим\s+|сборщик\s+|кэширование\s+)|зачем\s+нужен\s+|что\s+означает\s+)|\bразниц[аыуе]\s+между\b|\bчем\s+отлича(?:ется|ются)\b|^\s*(?:was\s+(?:ist|macht)\s+|wie\s+(?:funktioniert|funktionieren|verkleinern|unterscheiden)\s+|worin\s+unterscheid|welcher\s+http)|\bunterschied(?:e)?\s+zwischen\b)`)
+	recallTextbookComparisonRe   = regexp.MustCompile(`(?i)(?:\bdifference(?:s)?\s+between\b|\bdiffer(?:s|ing)?\s+from\b|\bin\s+general\b|\bunder\s+the\s+hood\b|\bразниц[аыуе]\s+между\b|\bчем\s+отлича(?:ется|ются)\b|\bunterschied(?:e)?\s+zwischen\b|\bworin\s+unterscheid(?:et|en)\s+sich\b)`)
+)
+
+func isNonLatinLetterWord(w string) bool {
+	for _, r := range w {
+		if unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMultilingualTextbookPrompt(prompt string) bool {
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return false
+	}
+	if len(workItemRefs(p)) > 0 || recallAnchorPathOrErrRe.MatchString(p) || recallAnchorNormativeRe.MatchString(p) || recallAnchorOwnershipRe.MatchString(p) || recallAnchorSymptomRe.MatchString(p) {
+		return false
+	}
+	return recallMultilingualTextbookRe.MatchString(p)
+}
+
+func isUnanchoredTextbookComparison(qText string) bool {
+	p := strings.TrimSpace(qText)
+	if p == "" {
+		return false
+	}
+	if len(workItemRefs(p)) > 0 || recallAnchorOwnershipRe.MatchString(p) || recallAnchorNormativeRe.MatchString(p) || recallAnchorPathOrErrRe.MatchString(p) || recallAnchorSymptomRe.MatchString(p) {
+		return false
+	}
+	return recallTextbookComparisonRe.MatchString(p)
+}
+
 func nonASCIIShare(words []string) float64 {
 	if len(words) == 0 {
 		return 0
 	}
 	n := 0
 	for _, w := range words {
-		if !isASCIIWord(w) {
+		if isNonLatinLetterWord(w) {
 			n++
 		}
 	}
@@ -1413,10 +1489,43 @@ func isCrossScriptWords(a, b []string) bool {
 	return (sa >= 0.50 && sb < 0.25) || (sb >= 0.50 && sa < 0.25)
 }
 
+func classifyCrossScript(qWords, dWords []string, sharedWords, sharedIDs int) (crossPure, crossMixed bool) {
+	if len(qWords) == 0 || len(dWords) == 0 {
+		return false, false
+	}
+	qNonLatin := 0
+	matchedNonLatin := 0
+	for _, w := range qWords {
+		if isNonLatinLetterWord(w) {
+			qNonLatin++
+			if sortedContains(dWords, w) {
+				matchedNonLatin++
+			}
+		}
+	}
+	dNonLatin := 0
+	for _, w := range dWords {
+		if isNonLatinLetterWord(w) {
+			dNonLatin++
+		}
+	}
+	dNonShare := float64(dNonLatin) / float64(len(dWords))
+	qNonShare := float64(qNonLatin) / float64(len(qWords))
+	if qNonLatin > 0 && matchedNonLatin == 0 && dNonLatin == 0 {
+		crossPure = qNonShare >= 0.50
+		crossMixed = qNonLatin >= 1 && (sharedWords >= 1 || sharedIDs >= 1)
+		return crossPure, crossMixed
+	}
+	if qNonLatin == 0 && dNonShare >= 0.50 && sharedWords == 0 {
+		return true, false
+	}
+	return false, false
+}
+
 // ScoreMemoryCandidate gates a plain `.md` memory hit using raw vector cosine plus
-// smoothed lexical evidence (with ConceptualReferenceTier elevation and cross-script
-// semantic corroboration), preventing rank-1 unit-normalized RRF scores from injecting
-// unrelated memories on generic prompts.
+// smoothed lexical evidence (with pure and mixed cross-script semantic corroboration),
+// preventing rank-1 unit-normalized RRF scores from injecting unrelated memories on
+// generic prompts without penalizing project questions phrased as "How does..."/"Which...".
 func ScoreMemoryCandidate(prompt, recordID, text string, vecCos, runnerUpCos float64, hasVector, bothLegs bool, minScore float64) (float64, bool) {
 	if minScore <= 0 {
 		minScore = 0.90
@@ -1431,7 +1540,20 @@ func ScoreMemoryCandidate(prompt, recordID, text string, vecCos, runnerUpCos flo
 	sharedIDs := sortedIntersectionCount(qIDs, dIDs)
 	// Smoothed IDF (N=16, df=1) for plain memory rows outside the Decision/Learning index.
 	unitIDF := math.Log(17.0/2.0) + 1.0
-	promptIDF := unitIDF*float64(len(qWords)) + 0.9*unitIDF*float64(len(qIDs))
+	crossPure, crossMixed := classifyCrossScript(qWords, dWords, sharedWords, sharedIDs)
+	denomWords := len(qWords)
+	if crossMixed {
+		latinQWords := 0
+		for _, w := range qWords {
+			if !isNonLatinLetterWord(w) {
+				latinQWords++
+			}
+		}
+		if latinQWords > 0 {
+			denomWords = latinQWords
+		}
+	}
+	promptIDF := unitIDF*float64(denomWords) + 0.9*unitIDF*float64(len(qIDs))
 	matchedIDF := unitIDF*float64(sharedWords) + 0.9*unitIDF*float64(sharedIDs)
 	coverage := 0.0
 	if promptIDF > 0 {
@@ -1443,14 +1565,31 @@ func ScoreMemoryCandidate(prompt, recordID, text string, vecCos, runnerUpCos flo
 		}
 		return 0, false
 	}
+	cmpBlocked := isUnanchoredTextbookComparison(qText) && !comparesBoth(qText, text) && vecCos < 0.62
 	evidenceFloor := recallEvidenceMin * (minScore / 0.90)
 	evidence := vecCos + recallLexWeight*min(matchedIDF, recallLexCap)*min(1.0, coverage/recallCovFull)
-	if bothLegs && sharedWords >= 2 && coverage >= recallCovFull && vecCos >= recallCosFloor {
+	if bothLegs && sharedWords >= 2 && coverage >= recallCovFull && vecCos >= 0.44 {
 		evidence += 2 * recallServerBonus
 	}
-	tier := ConceptualReferenceTier(qText)
-	if tier == 0 && isCrossScriptWords(qWords, dWords) {
-		crossOK := vecCos >= 0.55 || (vecCos >= 0.47 && ((runnerUpCos > 0 && vecCos-runnerUpCos >= 0.10) || (runnerUpCos == 0 && vecCos >= 0.52)))
+	if crossMixed && !cmpBlocked {
+		mixedOK := vecCos >= 0.44 && (
+			(sharedIDs >= 1 && vecCos >= 0.46) ||
+				sharedWords >= 2 ||
+				(sharedWords >= 1 && (bothLegs || vecCos >= 0.49 || (runnerUpCos > 0 && vecCos-runnerUpCos >= 0.05))))
+		if mixedOK {
+			score := max(evidence, evidenceFloor)
+			if bothLegs {
+				score += recallServerBonus
+			}
+			return score, true
+		}
+	}
+	if crossPure {
+		if cmpBlocked {
+			return evidence, false
+		}
+		crossOK := vecCos >= recallCosFloor ||
+			(vecCos >= 0.43 && ((runnerUpCos > 0 && vecCos-runnerUpCos >= 0.06) || (runnerUpCos == 0 && vecCos >= 0.47)))
 		if crossOK {
 			score := max(evidence, evidenceFloor)
 			if bothLegs {
@@ -1460,18 +1599,17 @@ func ScoreMemoryCandidate(prompt, recordID, text string, vecCos, runnerUpCos flo
 		}
 		return evidence, false
 	}
-	cosOK := vecCos >= recallCosFloor || (bothLegs && sharedWords >= 3 && coverage >= 0.30 && vecCos >= 0.47)
-	if !cosOK || evidence < evidenceFloor {
+	if cmpBlocked {
 		return evidence, false
 	}
-	if tier >= 2 {
-		if vecCos < recallConceptualLrnSoloCos && (vecCos < recallConceptualLrnCosFloor || evidence < evidenceFloor+recallConceptualLrnEvidenceBump) {
-			return evidence, false
-		}
-	} else if tier == 1 {
-		if vecCos < recallConceptualLrnSoloCos && (vecCos < recallConceptualSoftLrnCos || evidence < evidenceFloor+recallConceptualSoftLrnBump) {
-			return evidence, false
-		}
+	corrobShort := bothLegs && sharedWords >= 4 && coverage >= 0.65 && vecCos >= 0.44 &&
+		(runnerUpCos == 0 || vecCos-runnerUpCos >= 0.08)
+	if corrobShort {
+		evidence = max(evidence, evidenceFloor)
+	}
+	cosOK := vecCos >= recallCosFloor || corrobShort || (bothLegs && sharedWords >= 3 && coverage >= 0.30 && vecCos >= 0.47)
+	if !cosOK || evidence < evidenceFloor {
+		return evidence, false
 	}
 	score := evidence
 	if bothLegs {
@@ -1814,9 +1952,13 @@ func RankSpaceRecall(idx *RecallCorpusIndex, prompt string, serverHits []RecallS
 				}
 			}
 			promptMentionsDocRepo := opts.PromptMentionsRepoFn != nil && opts.PromptMentionsRepoFn(doc.Repo)
+			effTier := conceptualTier
+			if effTier < 2 && !promptMentionsDocRepo && !anchored && isMultilingualTextbookPrompt(prompt) {
+				effTier = 2
+			}
 			conceptualBlocked := false
-			if conceptualTier > 0 && !promptMentionsDocRepo {
-				if conceptualTier >= 2 {
+			if effTier > 0 && !promptMentionsDocRepo {
+				if effTier >= 2 {
 					if doc.Kind == "decision" {
 						conceptualBlocked = cos < recallConceptualDecSoloCos && (cos < recallConceptualDecCosFloor || evidence < evidenceFloor+recallConceptualDecEvidenceBump)
 					} else {
@@ -1830,10 +1972,11 @@ func RankSpaceRecall(idx *RecallCorpusIndex, prompt string, serverHits []RecallS
 					}
 				}
 			}
-			// Cross-script queries (e.g. Cyrillic prompt -> English record) have structurally
-			// zero stem overlap; corroborate using raw cosine and separation from runner-up.
+			// Cross-script queries (e.g. non-Latin prompt -> English record)
+			// have structurally zero stem overlap; corroborate using raw cosine and separation.
 			crossAccepted := false
-			if conceptualTier == 0 && sameRepo && isCrossScriptWords(qWords, doc.Words) && cos >= 0.49 {
+			crossPure, _ := classifyCrossScript(qWords, doc.Words, sharedWords, sharedIDs)
+			if effTier == 0 && !isMultilingualTextbookPrompt(prompt) && sameRepo && crossPure && cos >= 0.51 {
 				if cos >= 0.55 {
 					crossAccepted = true
 				} else {
@@ -1843,14 +1986,14 @@ func RankSpaceRecall(idx *RecallCorpusIndex, prompt string, serverHits []RecallS
 							crossRunner = ova.cos
 						}
 					}
-					if crossRunner > 0 && cos-crossRunner >= 0.10 {
+					if crossRunner > 0 && cos-crossRunner >= 0.08 {
 						crossAccepted = true
 					}
 				}
 			}
 			// A general question about a technology matches many records by its
 			// words alone. Name those only when it asks about their project.
-			allowNear := conceptualTier == 0 || promptMentionsDocRepo
+			allowNear := effTier == 0 || promptMentionsDocRepo
 			switch {
 			case quotedTrig, cand.WorkItemRef:
 			case crossAccepted:

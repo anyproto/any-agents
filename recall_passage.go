@@ -465,6 +465,9 @@ func promptPassagesFor(picked []promptHit, d *pureengine.DerivedState, idx map[s
 		}
 	}
 	var waiting []promptHit
+	memCountByQ := map[string]int{}
+	firstMemScoreByQ := map[string]float64{}
+	seenMemSlugByQ := map[string]map[string]bool{}
 	for _, p := range picked {
 		if len(out) == maxPromptPassages || p.related { // these come last
 			break
@@ -473,6 +476,35 @@ func promptPassagesFor(picked []promptHit, d *pureengine.DerivedState, idx map[s
 			continue
 		}
 		q := cmp.Or(p.question, prompt)
+		if p.h.Dataset != "prop" && p.h.Dataset != "editor_blocks" {
+			_, slug, hasSlug := strings.Cut(p.h.RecordId, ":")
+			if !hasSlug {
+				slug = p.h.RecordId
+			}
+			if seenMemSlugByQ[q] == nil {
+				seenMemSlugByQ[q] = map[string]bool{}
+			}
+			if seenMemSlugByQ[q][slug] {
+				continue
+			}
+			nMem := memCountByQ[q]
+			if nMem >= 2 {
+				continue
+			}
+			if nMem == 1 && (p.h.Score < 0.88 || p.h.Score < firstMemScoreByQ[q]-0.04) {
+				continue
+			}
+			before := len(out)
+			deliver(p, q)
+			if len(out) > before {
+				seenMemSlugByQ[q][slug] = true
+				memCountByQ[q] = nMem + 1
+				if nMem == 0 {
+					firstMemScoreByQ[q] = p.h.Score
+				}
+			}
+			continue
+		}
 		if lead, ok := leads[p.group()]; ok && (p.h.Dataset == "prop" || p.h.Dataset == "editor_blocks") && !supportsPrompt(idx[p.sp.Id], q, lead, p.h) {
 			waiting = append(waiting, p)
 			continue

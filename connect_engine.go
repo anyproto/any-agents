@@ -74,6 +74,7 @@ type ProjectOptions struct {
 	HistoryBudget  int // 0 = unlimited (full scan); >0 = bounded verification (prompt hook)
 	Deadline       time.Time
 	PrioritizeRefs []pureengine.ObjectRef // checked first within budget (shown guidance)
+	ReadOnly       bool                   // skip all /v1/local and disk cache writes
 }
 
 // Live observations from this request only. Routing still checks each
@@ -110,6 +111,7 @@ func projectSpaces(c *Client, st *State, opts ProjectOptions, pre *projectionPre
 	}
 
 	// Load personal routing confirmations from /v1/local (checks 409 local.disabled!).
+	readOnly := opts.ReadOnly || c.readOnly
 	var confirmedBindings map[string]pureengine.LocalBindingConfirmation
 	var localDisabled bool
 	forPrompt := pre != nil && !pre.routingOnly
@@ -202,7 +204,7 @@ func projectSpaces(c *Client, st *State, opts ProjectOptions, pre *projectionPre
 			}
 		}
 		if d, eff, ok := loadCachedDerived(projectHash); ok {
-			if pre != nil {
+			if pre != nil && !readOnly {
 				_ = saveCachedSlim(projectHash, d)
 			}
 			return d, eff, nil
@@ -245,7 +247,7 @@ func projectSpaces(c *Client, st *State, opts ProjectOptions, pre *projectionPre
 		allFacts = allFacts.Union(extracted)
 
 		// Persist verified FactSet + /v1/local manifest when scan for this space is 100% complete.
-		if !spaceLocalDisabled && !budgetHit && !timedOut && !spaceHasIncompleteHistory(sp.Id, &verMeta) && storeEpoch != "" {
+		if !readOnly && !spaceLocalDisabled && !budgetHit && !timedOut && !spaceHasIncompleteHistory(sp.Id, &verMeta) && storeEpoch != "" {
 			digestHash := computeSpaceDigestHash(sp.Id, storeEpoch, access, digestTokens, wire.ReviewRecords)
 			if err := saveCachedSpaceFacts(sp.Id, digestHash, extracted); err == nil {
 				_ = saveSpaceManifest(c, sp.Id, storeEpoch, len(digestTokens), access, wire.ReviewRecords, digestHash)
@@ -275,7 +277,7 @@ func projectSpaces(c *Client, st *State, opts ProjectOptions, pre *projectionPre
 	} else {
 		derived, effects = pureengine.Project(allFacts, extrinsic)
 	}
-	if !verMeta.LocalStoreDisabled && !verMeta.PromptTimedOut && len(opts.Queries) == 0 && len(spaceDigests) == len(orderedSpaces) && len(readableSpaces) > 0 {
+	if !readOnly && !verMeta.LocalStoreDisabled && !verMeta.PromptTimedOut && len(opts.Queries) == 0 && len(spaceDigests) == len(orderedSpaces) && len(readableSpaces) > 0 {
 		if projectHash == "" {
 			projectHash = computeProjectHash(st.Identity, currentSeatID(), scopeFilter, confirmedBindings, spaceDigests)
 		}
@@ -513,7 +515,7 @@ func loadSpaceWireInput(
 	}
 
 	// Save storeEpoch early when beginning to populate cache rows so budgeted runs accumulate progress.
-	if len(fetchIdxs) > 0 && storeEpoch != "" && prevEpoch != storeEpoch {
+	if !c.readOnly && len(fetchIdxs) > 0 && storeEpoch != "" && prevEpoch != storeEpoch {
 		if err := saveSpaceEpoch(c, sp.Id, storeEpoch); err != nil && isLocalDisabled(err) {
 			return wire, access, storeEpoch, nil, true, budgetHit, timedOut, nil
 		}
@@ -588,7 +590,7 @@ func loadSpaceWireInput(
 			})
 		}
 
-		if len(waveDocs) > 0 {
+		if !c.readOnly && len(waveDocs) > 0 {
 			if err := c.LocalUpsert("space", sp.Id, localCollRowCache, waveDocs); err != nil {
 				if isLocalDisabled(err) {
 					return wire, access, storeEpoch, nil, true, budgetHit, timedOut, nil
@@ -618,7 +620,7 @@ func loadSpaceWireInput(
 		}
 	}
 
-	if storeEpoch != "" && (prevEpoch != storeEpoch || len(fetchIdxs) == 0) {
+	if !c.readOnly && storeEpoch != "" && (prevEpoch != storeEpoch || len(fetchIdxs) == 0) {
 		if err := saveSpaceEpoch(c, sp.Id, storeEpoch); err != nil && isLocalDisabled(err) {
 			return wire, access, storeEpoch, nil, true, budgetHit, timedOut, nil
 		}

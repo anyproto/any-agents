@@ -15,12 +15,13 @@ import (
 
 // MemItem is one memory record / one memory .md file.
 type MemItem struct {
-	Scope string
-	Slug  string
-	Kind  string
-	Title string
-	Body  string
-	Links []string
+	Scope     string
+	Slug      string
+	Kind      string
+	Title     string
+	Body      string
+	Links     []string
+	UpdatedAt float64
 }
 
 func (m *MemItem) Id() string { return m.Scope + ":" + m.Slug }
@@ -86,6 +87,9 @@ func parseMemFile(path, scope string) (*MemItem, error) {
 		}
 	}
 	sort.Strings(item.Links)
+	if fi, err := os.Stat(path); err == nil {
+		item.UpdatedAt = float64(fi.ModTime().Unix())
+	}
 	return item, nil
 }
 
@@ -114,6 +118,7 @@ func memItemFromRecord(r map[string]any) *MemItem {
 	if m.Kind == "" {
 		m.Kind = "project"
 	}
+	m.UpdatedAt = recordFloat(r, "updatedAt")
 	return m
 }
 
@@ -257,43 +262,109 @@ func renderSharedMemFile(m *MemItem, space string) string {
 }
 
 // renderMemoryIndex regenerates MEMORY.md from the synced set and the
-// shared sets.
+// shared sets, keeping high-signal user/feedback rules and shared team
+// entries ahead of long personal project/reference tails so they fit
+// inside Claude Code's 200-line / 25 KB startup limit.
 func renderMemoryIndex(items []*MemItem, files map[string]string, shared []SharedSet) string {
-	sorted := append([]*MemItem(nil), items...)
-	sort.Slice(sorted, func(i, j int) bool {
-		a, b := sorted[i], sorted[j]
-		ka, kb := 9, 9
-		if v, ok := kindOrder[a.Kind]; ok {
-			ka = v
+	const (
+		maxIndexLines = 192
+		maxIndexBytes = 24000
+		maxTitleRunes = 110
+	)
+	sortMem := func(src []*MemItem) []*MemItem {
+		out := append([]*MemItem(nil), src...)
+		sort.Slice(out, func(i, j int) bool {
+			a, b := out[i], out[j]
+			ka, kb := 9, 9
+			if v, ok := kindOrder[a.Kind]; ok {
+				ka = v
+			}
+			if v, ok := kindOrder[b.Kind]; ok {
+				kb = v
+			}
+			if ka != kb {
+				return ka < kb
+			}
+			if a.UpdatedAt != b.UpdatedAt {
+				return a.UpdatedAt > b.UpdatedAt
+			}
+			return a.Slug < b.Slug
+		})
+		return out
+	}
+	var priorityItems, tailItems []*MemItem
+	for _, m := range sortMem(items) {
+		if m.Kind == "user" || m.Kind == "feedback" {
+			priorityItems = append(priorityItems, m)
+		} else {
+			tailItems = append(tailItems, m)
 		}
-		if v, ok := kindOrder[b.Kind]; ok {
-			kb = v
+	}
+	var activeShared []SharedSet
+	for _, ss := range shared {
+		if len(ss.Items) > 0 {
+			activeShared = append(activeShared, ss)
 		}
-		if ka != kb {
-			return ka < kb
-		}
-		return a.Slug < b.Slug
-	})
+	}
+
 	var b strings.Builder
-	b.WriteString("# Memory index\n\n")
-	for _, m := range sorted {
+	lines := 0
+	omitted := 0
+	totalLines := func(s string) int { return strings.Count(s, "\n") }
+	writeRaw := func(s string) {
+		b.WriteString(s)
+		lines += totalLines(s)
+	}
+	writeEntry := func(line string) bool {
+		if lines+totalLines(line) >= maxIndexLines || b.Len()+len(line) >= maxIndexBytes {
+			omitted++
+			return false
+		}
+		b.WriteString(line)
+		lines += totalLines(line)
+		return true
+	}
+
+	writeRaw("# Memory index\n\n")
+	for _, m := range priorityItems {
 		file := files[m.Id()]
 		if file == "" {
 			file = m.Slug + ".md"
 		}
-		fmt.Fprintf(&b, "- [%s](%s) — %s\n", m.Slug, file, m.Title)
+		writeEntry(fmt.Sprintf("- [%s](%s) — %s\n", m.Slug, file, trunc(m.Title, maxTitleRunes)))
 	}
-	for _, ss := range shared {
-		if len(ss.Items) == 0 {
+	for _, ss := range activeShared {
+		header := fmt.Sprintf("\n## Shared by %s (your own entries are editable and sync on push; other members' are read-only)\n\n", ss.Space)
+		if lines+totalLines(header)+1 >= maxIndexLines || b.Len()+len(header) >= maxIndexBytes {
+			omitted += len(ss.Items)
 			continue
 		}
-		fmt.Fprintf(&b, "\n## Shared by %s (your own entries are editable and sync on push; other members' are read-only)\n\n", ss.Space)
-		sorted := append([]*MemItem(nil), ss.Items...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Slug < sorted[j].Slug })
-		for _, m := range sorted {
+		writeRaw(header)
+		for _, m := range sortMem(ss.Items) {
 			file := safeFile(m.Slug)
-			fmt.Fprintf(&b, "- [%s](shared/%s/%s) — %s\n", strings.TrimSuffix(file, ".md"), ss.Dir, file, m.Title)
+			writeEntry(fmt.Sprintf("- [%s](shared/%s/%s) — %s\n", strings.TrimSuffix(file, ".md"), ss.Dir, file, trunc(m.Title, maxTitleRunes)))
 		}
+	}
+	if len(tailItems) > 0 {
+		if len(activeShared) > 0 {
+			header := "\n## Personal project & reference\n\n"
+			if lines+totalLines(header)+1 >= maxIndexLines || b.Len()+len(header) >= maxIndexBytes {
+				omitted += len(tailItems)
+				tailItems = nil
+			} else {
+				writeRaw(header)
+			}
+		}
+		for _, m := range tailItems {
+			file := files[m.Id()]
+			if file == "" {
+				file = m.Slug + ".md"
+			}
+			writeEntry(fmt.Sprintf("- [%s](%s) — %s\n", m.Slug, file, trunc(m.Title, maxTitleRunes)))
+		}
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "- … (+%d older entries in this folder; auto-recall and any-connect search cover all of them)\n", omitted)
 	}
 	return b.String()
 }
