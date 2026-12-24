@@ -16,8 +16,8 @@ import (
 // expands it into the bundle ensure requests.
 
 const (
-	version      = "0.5.2"
-	setupVersion = 9 // bump to force a full re-ensure on every machine
+	version      = "0.6.0-connect"
+	setupVersion = 10 // bump to force a full re-ensure on every machine
 
 	// pageType is any's built-in document type every collection member has.
 	pageType = "page"
@@ -27,6 +27,7 @@ const (
 	dsConfig   = "config"
 	dsStats    = "stats"
 	dsFeedback = "feedback"
+	dsReviews  = "reviews"
 )
 
 //go:embed schema.cnf
@@ -64,15 +65,15 @@ func spaceName() string {
 // case-insensitively; unknown keys are errors.
 
 type bundleSpec struct {
-	Id, Name, XKey               string
-	Hidden, Collection, Optional bool
-	Icon                         iconSpec
-	Miniapp                      *struct{ Pos string }
-	Layout                       *struct{ Type string }
-	Parts                        []string
-	Records                      list[recordSpec]
-	Properties                   list[propSpec]
-	Choices                      map[string]list[optionSpec]
+	Id, Name, XKey                        string
+	Hidden, Collection, Optional, Derived bool
+	Icon                                  iconSpec
+	Miniapp                               *struct{ Pos string }
+	Layout                                *struct{ Type string }
+	Parts                                 []string
+	Records                               list[recordSpec]
+	Properties                            list[propSpec]
+	Choices                               map[string]list[optionSpec]
 }
 
 type iconSpec struct{ Glyph, Color string }
@@ -89,6 +90,10 @@ type optionSpec struct{ Name, Color string }
 type recordSpec struct {
 	Name, DisplayName string
 	SkipHistory       bool
+	IdRule            string // "user" (default) or "auto"
+	DeleteBy          string // "author" (default) or "none"
+	MutableBy         string // "author" (default) or "never"
+	ReviewStamps      bool   // true: stamp reviewer=creator, recordedAt=createTime
 	Search            struct {
 		Title string `json:"title,omitempty"`
 		Text  string `json:"text,omitempty"`
@@ -104,11 +109,16 @@ var propKinds = map[string]string{
 	"text": "string", "longtext": "string", "url": "string",
 	"datetime": "datetime", "date": "datetime", "checkbox": "boolean", "number": "number",
 	"choice": "array", "relation": "array", "member": "array",
+	"array": "array", "object": "object",
 	// links is this tool's slug for an array of any:// references of any
 	// shape: any checks no values of a slug it does not know, and the
 	// links marker puts each value into the link index.
 	"links": "array",
 }
+
+// externalRelationTargets are legacy Multimem xKeys referenced by relation
+// definitions without requiring auto-install of their bundle (SA1).
+var externalRelationTargets = []string{"mp_session"}
 
 var fieldKinds = []string{"string", "number", "boolean", "array", "object", "datetime"}
 
@@ -221,8 +231,8 @@ func (p propSpec) check(options list[optionSpec], xkeys []string) error {
 		c.need(o.val.Name != "" && o.val.Color != "", "choice %s needs a name and a color", o.key)
 	}
 	c.need(p.Type == "relation" || len(p.To) == 0, "to is for relations")
-	c.none(missing(p.To, xkeys), "to %q: no bundle has that xKey")
-	c.need(p.Type == "relation" || p.Type == "member" || !p.Multiple, "multiple is for relations and members")
+	c.none(missing(p.To, append(slices.Clone(xkeys), externalRelationTargets...)), "to %q: no bundle has that xKey")
+	c.need(p.Type == "relation" || p.Type == "member" || p.Type == "choice" || !p.Multiple, "multiple is for relations, members and choices")
 	c.need(p.Index == "" || p.Index == "none" || p.Index == "basic", "unknown index %q", p.Index)
 	return c.err
 }
@@ -230,9 +240,13 @@ func (p propSpec) check(options list[optionSpec], xkeys []string) error {
 func (r recordSpec) check() error {
 	var c checker
 	c.need(r.Name != "", "name is required")
+	activeStamps := stamps
+	if r.ReviewStamps {
+		activeStamps = reviewStamps
+	}
 	for _, f := range r.Fields {
 		c.need(slices.Contains(fieldKinds, f.val.Kind), "%s: unknown kind %q", f.key, f.val.Kind)
-		c.need(!slices.ContainsFunc(stamps, func(s [2]string) bool { return s[0] == f.key }), "%s: every dataset gets that stamp", f.key)
+		c.need(!slices.ContainsFunc(activeStamps, func(s [2]string) bool { return s[0] == f.key }), "%s: every dataset gets that stamp", f.key)
 	}
 	c.none(missing([]string{r.Search.Title, r.Search.Text}, r.Fields.keys()), "search names %q, which is no field")
 	return c.err
@@ -251,8 +265,11 @@ func bundleDrafts(kind string) map[string]*BundleEnsure {
 	return out
 }
 
+// reviewStamps are the immutable server-derived stamps on connect-review/v1.
+var reviewStamps = [][2]string{{"reviewer", "creator"}, {"recordedAt", "createTime"}}
+
 func (b bundleSpec) expand(kind string) *BundleEnsure {
-	e := &BundleEnsure{Id: b.Id, Name: b.Name, XKey: b.XKey, Hidden: b.Hidden, Collection: b.Collection}
+	e := &BundleEnsure{Id: b.Id, Name: b.Name, XKey: b.XKey, Hidden: b.Hidden, Collection: b.Collection, Derived: b.Derived}
 	if b.Layout != nil {
 		e.Layout = map[string]any{"type": b.Layout.Type}
 	}
@@ -278,7 +295,10 @@ func (b bundleSpec) expand(kind string) *BundleEnsure {
 }
 
 func (p propSpec) expand(xkey, pos string, choices list[optionSpec]) PropertyDraft {
-	xf := map[string]any{"type": p.Type, "pos": pos}
+	xf := map[string]any{"pos": pos}
+	if p.Type != "array" && p.Type != "object" {
+		xf["type"] = p.Type
+	}
 	d := PropertyDraft{XKey: xkey, Name: p.Name, Kind: propKinds[p.Type], XFormat: xf}
 	switch p.Type {
 	case "choice":
@@ -286,7 +306,7 @@ func (p propSpec) expand(xkey, pos string, choices list[optionSpec]) PropertyDra
 		for i, o := range choices {
 			options[o.key] = map[string]any{"name": o.val.Name, "color": o.val.Color, "pos": lexPos(i)}
 		}
-		xf["config"], xf["options"] = map[string]any{"multiple": false}, options
+		xf["config"], xf["options"] = map[string]any{"multiple": p.Multiple}, options
 	case "relation", "member":
 		xf["config"] = map[string]any{"multiple": p.Multiple}
 		if len(p.To) > 0 {
@@ -307,22 +327,38 @@ func (p propSpec) expand(xkey, pos string, choices list[optionSpec]) PropertyDra
 }
 
 func (r recordSpec) expand(key, pos string) map[string]any {
+	mutableBy := r.MutableBy
+	if mutableBy == "" {
+		mutableBy = "author"
+	}
+	idRule := r.IdRule
+	if idRule == "" {
+		idRule = "user"
+	}
+	deleteBy := r.DeleteBy
+	if deleteBy == "" {
+		deleteBy = "author"
+	}
+	activeStamps := stamps
+	if r.ReviewStamps {
+		activeStamps = reviewStamps
+	}
 	var fields []any
 	for _, f := range r.Fields {
-		fd := map[string]any{"key": f.key, "kind": f.val.Kind, "mutableBy": "author"}
+		fd := map[string]any{"key": f.key, "kind": f.val.Kind, "mutableBy": mutableBy}
 		if f.val.Required {
 			fd["required"] = true
 		}
 		fields = append(fields, fd)
 	}
-	for _, s := range stamps {
+	for _, s := range activeStamps {
 		fd := map[string]any{"key": s[0], "stamp": s[1]}
-		if s[1] != "creator" {
+		if s[1] != "creator" && !r.ReviewStamps {
 			fd["xFormat"] = map[string]any{"type": "datetime"}
 		}
 		fields = append(fields, fd)
 	}
-	ds := map[string]any{"key": key, "idRule": "user", "deleteBy": "author", "displayName": r.DisplayName, "fields": fields}
+	ds := map[string]any{"key": key, "idRule": idRule, "deleteBy": deleteBy, "displayName": r.DisplayName, "fields": fields}
 	if r.Search.Title != "" || r.Search.Text != "" {
 		ds["search"] = r.Search
 	}

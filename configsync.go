@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,23 @@ func configSkipped(rel string) bool {
 		}
 	}
 	return false
+}
+
+// retiredMultimemConfigSkipped reports whether rel is under skills/multimem
+// while Multimem is retired (the default any-connect install mode unless
+// install-receipt.json explicitly records KeepMultimem: true). Ignoring it on
+// both local scan and remote fetch prevents pullConfig from re-downloading the
+// retired skill onto fresh devices and keeps pushConfig from tripping its 50%
+// mass-deletion safety valve, while leaving remote backup records in Agents
+// intact for reversible uninstall.
+func retiredMultimemConfigSkipped(rel string) bool {
+	if rel != "skills/multimem" && !strings.HasPrefix(rel, "skills/multimem/") {
+		return false
+	}
+	if r, err := loadInstallReceipt(); err == nil && r != nil && r.KeepMultimem {
+		return false
+	}
+	return true
 }
 
 var textExt = map[string]bool{
@@ -97,6 +115,9 @@ func scanConfigBundle() (map[string]*localConf, error) {
 	add := func(path string) error {
 		rel, _ := filepath.Rel(base, path)
 		rel = filepath.ToSlash(rel)
+		if configSkipped(rel) || retiredMultimemConfigSkipped(rel) {
+			return nil
+		}
 		if skipConfigSymlink(tool, rel) {
 			return nil
 		}
@@ -138,7 +159,7 @@ func scanConfigBundle() (map[string]*localConf, error) {
 				return err
 			}
 			if d.IsDir() {
-				if rel, _ := filepath.Rel(base, path); configSkipped(filepath.ToSlash(rel)) {
+				if rel, _ := filepath.Rel(base, path); configSkipped(filepath.ToSlash(rel)) || retiredMultimemConfigSkipped(filepath.ToSlash(rel)) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -163,11 +184,17 @@ func fetchConfigRecords(c *Client, sp *Space) (map[string]map[string]any, error)
 			continue // a removed file; the id stays reusable
 		}
 		rel, _ := r["path"].(string)
-		if id, ok := r["id"].(string); ok && configPathAllowed(currentTool(), rel) && id == configId(rel) && !skipConfigSymlink(currentTool(), rel) {
+		if id, ok := r["id"].(string); ok && configPathAllowed(currentTool(), rel) && id == configId(rel) && !skipConfigSymlink(currentTool(), rel) && !retiredMultimemConfigSkipped(rel) {
 			out[id] = r
 		}
 	}
 	return out, nil
+}
+
+// confRecordHash is the content hash a config record was written with.
+func confRecordHash(r map[string]any) string {
+	h, _ := r["sha256"].(string)
+	return h
 }
 
 // retractConfig marks records of removed files; records are never
@@ -191,7 +218,7 @@ func retractConfig(c *Client, sp *Space, ids []string) error {
 // and moves their records out of remote.
 func splitSkipped(ss *SyncState, remote map[string]map[string]any) map[string]map[string]any {
 	for id, s := range ss.Records {
-		if !configPathAllowed(currentTool(), s.File) || configSkipped(s.File) || skipConfigSymlink(currentTool(), s.File) {
+		if !configPathAllowed(currentTool(), s.File) || configSkipped(s.File) || retiredMultimemConfigSkipped(s.File) || skipConfigSymlink(currentTool(), s.File) {
 			delete(ss.Records, id)
 		}
 	}
@@ -231,6 +258,7 @@ func pullConfig(c *Client, sp *Space) (int, error) {
 		return 0, err
 	}
 	splitSkipped(ss, remote)
+	ss.settle(remote, confRecordHash)
 	applied := 0
 	base := currentTool().Home()
 	for id, r := range remote {
@@ -247,7 +275,7 @@ func pullConfig(c *Client, sp *Space) (int, error) {
 			localHash = contentHash(string(l.data))
 		}
 		if hasLocal && localHash == wantHash {
-			ss.Records[id] = &SyncEntry{File: rel, Hash: wantHash, RemoteUpdatedAt: updatedAt}
+			ss.track(id, rel, wantHash, updatedAt)
 			continue
 		}
 		localChanged := hasLocal && (!hasState || localHash != s.Hash)
@@ -277,7 +305,7 @@ func pullConfig(c *Client, sp *Space) (int, error) {
 		if err := os.WriteFile(target, data, 0o644); err != nil {
 			return applied, err
 		}
-		ss.Records[id] = &SyncEntry{File: rel, Hash: contentHash(string(data)), RemoteUpdatedAt: updatedAt}
+		ss.track(id, rel, contentHash(string(data)), updatedAt)
 		applied++
 	}
 	// Remote deletions — same safety valve as pullMemory: never let a
@@ -315,7 +343,7 @@ func pushConfig(c *Client, sp *Space) error {
 	if err != nil {
 		return err
 	}
-	root, coll := sp.owner("app"), sp.coll(dsConfig)
+	root := sp.owner("app")
 	if skipped := splitSkipped(ss, remote); len(skipped) > 0 {
 		var ids, files []string
 		for id, r := range skipped {
@@ -332,15 +360,17 @@ func pushConfig(c *Client, sp *Space) error {
 			}
 		}
 	}
+	ss.settle(remote, confRecordHash)
 	var records []UpsertRecord
-	var staleFiles []string
+	sent := map[string]*SyncEntry{}
 	attached := map[string]string{} // record id → file attached for it
+	replaced := map[string]string{} // record id → file its stored record still names
 	for id, l := range local {
 		h := contentHash(string(l.data))
 		r, known := remote[id]
 		if known {
-			if rh, _ := r["sha256"].(string); rh == h {
-				ss.Records[id] = &SyncEntry{File: l.rel, Hash: h, RemoteUpdatedAt: recordFloat(r, "updatedAt")}
+			if confRecordHash(r) == h {
+				ss.track(id, l.rel, h, recordFloat(r, "updatedAt"))
 				continue
 			}
 			if st, tracked := ss.Records[id]; tracked && st.Hash == h {
@@ -363,26 +393,41 @@ func pushConfig(c *Client, sp *Space) error {
 			attached[id] = fid
 			if known {
 				if old, _ := r["fileId"].(string); old != "" {
-					staleFiles = append(staleFiles, old)
+					replaced[id] = old
 				}
 			}
 		}
 		records = append(records, UpsertRecord{Id: id, Fields: fields})
+		sent[id] = &SyncEntry{File: l.rel, Hash: h}
 	}
+	var stored map[string]bool
+	var pushErr error
 	if len(records) > 0 {
-		res, err := c.Upsert(sp.Id, root, coll, records)
-		if err != nil {
-			return err
-		}
+		res, err := ss.upsert(c, sp, dsConfig, records, sent)
 		for _, rej := range res.Rejections {
 			fmt.Fprintf(os.Stderr, "any-agents: config push rejected %s: %s\n", rej.Id, rej.Reason)
-			if fid := attached[rej.Id]; fid != "" {
-				staleFiles = append(staleFiles, fid) // nothing references it
+		}
+		// Delete the attachment that no record names any more. While the
+		// outcome is open, the record can name either one.
+		for id := range sent {
+			unused := attached[id]
+			if res.Stored[id] {
+				unused = replaced[id]
+			} else if res.mayBeStored(id) {
+				continue
+			}
+			if unused != "" && attached[id] != replaced[id] {
+				_ = c.DeleteFile(sp.Id, unused)
 			}
 		}
-		for _, fid := range staleFiles {
-			_ = c.DeleteFile(sp.Id, fid)
+		if err != nil {
+			if !isPayloadTooLarge(err) {
+				return err
+			}
+			pushErr = err
+			reportTooLarge("config push", res)
 		}
+		stored = res.Stored
 	}
 	var gone []string
 	for id := range ss.Records {
@@ -410,9 +455,10 @@ func pushConfig(c *Client, sp *Space) error {
 		return err
 	}
 	for id, l := range local {
-		if r, ok := remote[id]; ok {
-			ss.Records[id] = &SyncEntry{File: l.rel, Hash: contentHash(string(l.data)), RemoteUpdatedAt: recordFloat(r, "updatedAt")}
+		h := contentHash(string(l.data))
+		if r, ok := remote[id]; ok && (stored[id] || confRecordHash(r) == h) {
+			ss.track(id, l.rel, h, recordFloat(r, "updatedAt"))
 		}
 	}
-	return ss.save()
+	return cmp.Or(pushErr, ss.save())
 }

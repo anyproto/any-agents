@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,8 +44,9 @@ type Space struct {
 }
 
 const (
-	kindPrivate = "private"
-	kindCollab  = "collab"
+	kindPrivate      = "private"
+	kindCollab       = "collab"
+	kindOwnerArchive = "owner_archive"
 )
 
 // State is the per-machine bootstrap cache (~/.any-agents/state.json).
@@ -51,8 +54,9 @@ type State struct {
 	Version       int               `json:"version"`
 	Identity      string            `json:"identity,omitempty"` // own account id
 	TechSpaceId   string            `json:"techSpaceId,omitempty"`
-	Private       string            `json:"private,omitempty"` // private space id
-	Addr          string            `json:"addr,omitempty"`    // pin of 0.3.0 installs; moved to the pin file by the next install
+	Private       string            `json:"private,omitempty"`      // private space id
+	OwnerArchive  string            `json:"ownerArchive,omitempty"` // owner-only archive space id
+	Addr          string            `json:"addr,omitempty"`         // pin of 0.3.0 installs; moved to the pin file by the next install
 	Spaces        map[string]*Space `json:"spaces,omitempty"`
 	LastSessionId string            `json:"lastSessionId,omitempty"`
 }
@@ -126,6 +130,9 @@ func (st *State) addSpace(id, name, kind string) *Space {
 
 // private is the private space (nil before install).
 func (st *State) private() *Space { return st.space(st.Private) }
+
+// ownerArchive is the owner-only archive space (nil until created/resolved).
+func (st *State) ownerArchive() *Space { return st.space(st.OwnerArchive) }
 
 // collabs lists the collab spaces by name.
 func (st *State) collabs() []*Space {
@@ -217,14 +224,22 @@ func (sp *Space) isA(row map[string]any, name string) bool {
 	}
 	return typeOf(row) == sp.owner(name)
 }
-func (sp *Space) prop(name, xkey string) string { return sp.bundle(name).Props[xkey] }
-func (sp *Space) coll(key string) string        { return sp.bundle("app").Collections[key] }
+func (sp *Space) prop(name, xkey string) string { return sp.lookup(name).Props[xkey] }
+func (sp *Space) coll(key string) string        { return sp.lookup("app").Collections[key] }
 func (sp *Space) save() error                   { return sp.st.save() }
 
 // ready reports whether every required bundle resolved in the space.
+// For collab spaces, accept either the agents-* suite (app+doc+project) or
+// a Multimem-only mp.* space (decision or learning) so Connect never dumps
+// agents-* collections into an mp.*-only space (S2/S3).
 func (sp *Space) ready() bool {
 	if sp.Id == "" || !sp.Usecases["collections"] {
 		return false
+	}
+	if sp.Kind == kindCollab {
+		hasAgents := sp.has("app") && sp.has("doc") && sp.has("project")
+		hasMP := sp.has("decision") || sp.has("learning")
+		return hasAgents || hasMP
 	}
 	for _, n := range bundleNames {
 		if !optionalBundles[n] && !sp.has(n) {
@@ -248,7 +263,46 @@ type SyncEntry struct {
 
 type SyncState struct {
 	Records map[string]*SyncEntry `json:"records"`
-	path    string
+	// Sent is what this machine last wrote to a record, until a read shows
+	// the outcome. An answer can get lost after the space took the write.
+	Sent map[string]*SyncEntry `json:"sent,omitempty"`
+	path string
+}
+
+// track remembers that a file and its record had this content.
+func (ss *SyncState) track(id, file, hash string, updatedAt float64) {
+	ss.Records[id] = &SyncEntry{File: file, Hash: hash, RemoteUpdatedAt: updatedAt}
+	delete(ss.Sent, id)
+}
+
+// settle recognizes this machine's own writes in the space. Without it an
+// unconfirmed write looks like an edit from another device, which would
+// undo what happened to the file here since: a revert, an edit, a removal.
+func (ss *SyncState) settle(remote map[string]map[string]any, hash func(map[string]any) string) {
+	for id, e := range ss.Sent {
+		if r, ok := remote[id]; ok && hash(r) == e.Hash {
+			ss.track(id, e.File, e.Hash, recordFloat(r, "updatedAt"))
+		}
+	}
+}
+
+// upsert writes records to one of the space's own datasets. The writes are
+// noted on disk first, so that even a crash before the answer is covered.
+func (ss *SyncState) upsert(c *Client, sp *Space, dataset string, records []UpsertRecord, sent map[string]*SyncEntry) (*UpsertResult, error) {
+	if ss.Sent == nil {
+		ss.Sent = map[string]*SyncEntry{}
+	}
+	maps.Copy(ss.Sent, sent)
+	if err := ss.save(); err != nil {
+		return &UpsertResult{}, err
+	}
+	res, err := c.Upsert(sp.Id, sp.owner("app"), sp.coll(dataset), records)
+	for id := range sent {
+		if !res.mayBeStored(id) {
+			delete(ss.Sent, id)
+		}
+	}
+	return res, cmp.Or(err, ss.save())
 }
 
 func loadSyncState(name string) (*SyncState, error) {

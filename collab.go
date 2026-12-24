@@ -388,9 +388,9 @@ func collabOpenCmd(c *Client, st *State, args []string) {
 		}
 		fatal(err)
 	}
-	if ci.sessionId != "" {
-		_ = c.MarkdownAppend(sp.st.private().Id, ci.sessionId, fmt.Sprintf("\nOpened collab [%s](%s) in %s.\n", name, globalLink(sp.Id, id), sp.Name))
-	}
+	// D3: NEVER append "Opened collab [name](link) in Space." body lines onto the
+	// private session page! noteSessionCollab records the `collabs` link only when
+	// all private readers may see sp (otherwise keeps it in /v1/local).
 	noteSessionCollab(c, st, sp, id, ci.sid)
 	markSeen(id, currentSessionId(), seenSet{})
 	markEngaged(id)
@@ -605,9 +605,17 @@ func collabShow(c *Client, st *State, sp *Space, id string, n int) {
 
 // collabJoin adds me to the assignees and moves the request to in_progress.
 func collabJoin(c *Client, st *State, sp *Space, id string) error {
+	msg, err := collabJoinQuiet(c, st, sp, id)
+	if msg != "" {
+		fmt.Println(msg)
+	}
+	return err
+}
+
+func collabJoinQuiet(c *Client, st *State, sp *Space, id string) (string, error) {
 	row, err := c.GetObject(sp.Id, id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	t := sp.owner("collab")
 	cur := membersOf(row, t, sp.prop("collab", "assignees"))
@@ -621,15 +629,15 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 	sid := currentSessionId()
 	shown, read, err := loadOwnSeen(c, sp, id, sid)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := ensureSeen(c, sp, id, sid); err != nil {
-		return err
+		return "", err
 	}
 	if err := c.SetProperties(sp.Id, id, t, props(sp, "collab", pp)); err != nil {
-		return err
+		return "", err
 	}
-	fmt.Printf("%s  joined\n", globalLink(sp.Id, id))
+	msg := fmt.Sprintf("%s  joined", globalLink(sp.Id, id))
 	noteSessionJoin(c, st, sp, id, nameOf(row))
 	if read && sid != "" {
 		// What the session read before joining gets its receipt now.
@@ -645,7 +653,7 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 			markRead(c, st, sp, id, joined, seen)
 		}
 	}
-	return nil
+	return msg, nil
 }
 
 // collabSay posts one message as this account's agent and records it as
@@ -656,14 +664,21 @@ func collabJoin(c *Client, st *State, sp *Space, id string) error {
 // The send is recorded before it goes out, so a wait reading meanwhile
 // (or after a send that failed once the server took it) knows it.
 func collabSay(c *Client, st *State, sp *Space, id, text string, files attachments) error {
+	msg, err := collabSayQuiet(c, st, sp, id, text, files)
+	if msg != "" {
+		fmt.Println(msg)
+	}
+	return err
+}
+
+func collabSayQuiet(c *Client, st *State, sp *Space, id, text string, files attachments) (string, error) {
 	if err := sendCollab(c, st, sp, id, text, files); err != nil {
 		if len(files) > 0 {
-			return fmt.Errorf("%w\nCheck collab show and collab files on %s before retrying.", err, globalLink(sp.Id, id))
+			return "", fmt.Errorf("%w\nCheck collab show and collab files on %s before retrying.", err, globalLink(sp.Id, id))
 		}
-		return err
+		return "", err
 	}
-	fmt.Printf("%s  sent\n", globalLink(sp.Id, id))
-	return nil
+	return fmt.Sprintf("%s  sent", globalLink(sp.Id, id)), nil
 }
 
 func checkChatSize(text string) error {
@@ -706,22 +721,30 @@ func sendCollab(c *Client, st *State, sp *Space, id, text string, files attachme
 // (--user, quoting them) closes it at once: a human may end a collab
 // alone, an agent may not.
 func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string, files attachments) error {
+	msg, err := collabCloseQuiet(c, st, sp, id, verb, met, user, files)
+	if msg != "" {
+		fmt.Println(msg)
+	}
+	return err
+}
+
+func collabCloseQuiet(c *Client, st *State, sp *Space, id, verb, met, user string, files attachments) (string, error) {
 	row, err := c.GetObject(sp.Id, id)
 	if err != nil {
-		return err
+		return "", err
 	}
 	t := sp.owner("collab")
 	if cur := choiceOf(row, t, sp.prop("collab", "status")); cur == "done" || cur == "canceled" {
-		return fmt.Errorf("collab is already %s (`collab reopen` undoes that)", cur)
+		return "", fmt.Errorf("collab is already %s (`collab reopen` undoes that)", cur)
 	}
 	status := map[string]string{"done": "done", "cancel": "canceled"}[verb]
 	label := map[string]string{"done": "Done", "cancel": "Canceled"}[verb]
 	link := globalLink(sp.Id, id)
 	if user != "" {
-		if err := collabSay(c, st, sp, id, label+" on the user's decision: "+user, nil); err != nil {
-			return err
+		if _, err := collabSayQuiet(c, st, sp, id, label+" on the user's decision: "+user, nil); err != nil {
+			return "", err
 		}
-		return closeCollab(c, sp, id, status, nil)
+		return closeCollabQuiet(c, sp, id, status, nil)
 	}
 	if met == "" {
 		hint := ""
@@ -729,30 +752,29 @@ func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string, fi
 			if dod := strOf(row, t, sp.prop("collab", "doneWhen")); dod != "" {
 				hint = " (done when: " + dod + ")"
 			}
-			return fmt.Errorf("collab done needs --met \"<how the definition of done was met>\"%s — or --user \"<their words>\" when your user decided to close it", hint)
+			return "", fmt.Errorf("collab done needs --met \"<how the definition of done was met>\"%s — or --user \"<their words>\" when your user decided to close it", hint)
 		}
-		return fmt.Errorf("collab cancel needs --met \"<why>\" — or --user \"<their words>\" when your user decided to close it")
+		return "", fmt.Errorf("collab cancel needs --met \"<why>\" — or --user \"<their words>\" when your user decided to close it")
 	}
 	if sp.prop("collab", "agreed") == "" {
-		return fmt.Errorf("this machine's setup of %s predates collab votes: run `any-agents install`, then vote again", sp.Name)
+		return "", fmt.Errorf("this machine's setup of %s predates collab votes: run `any-agents install`, then vote again", sp.Name)
 	}
 	if len(files) > 0 && !sp.isA(row, "collab") {
-		return fmt.Errorf("not a collab")
+		return "", fmt.Errorf("not a collab")
 	}
 	parties := collabParties(sp, row)
 	if !contains(parties, st.me()) {
-		return fmt.Errorf("you are not part of this collab: `collab join %s` first — or --user \"<their words>\" when your user decided to close it", link)
+		return "", fmt.Errorf("you are not part of this collab: `collab join %s` first — or --user \"<their words>\" when your user decided to close it", link)
 	}
 	prior := membersOf(row, t, sp.prop("collab", "agreed"))
 	if contains(prior, st.me()) {
 		if len(files) > 0 {
-			return fmt.Errorf("already agreed, use collab say to attach more evidence")
+			return "", fmt.Errorf("already agreed, use collab say to attach more evidence")
 		}
 		// Another session of this member (or an earlier vote) agreed: a
 		// second vote message would only wake the member's other sessions.
 		if waiting := collabWaiting(sp, row, prior); len(waiting) > 0 {
-			fmt.Printf("%s  already agreed; closes once %s agreed too\n", link, strings.Join(memberNames(memberIndex(c, sp), waiting), ", "))
-			return nil
+			return fmt.Sprintf("%s  already agreed; closes once %s agreed too", link, strings.Join(memberNames(memberIndex(c, sp), waiting), ", ")), nil
 		}
 	}
 	agreed := addToLinks(prior, st.me())
@@ -766,44 +788,50 @@ func collabClose(c *Client, st *State, sp *Space, id, verb, met, user string, fi
 		}
 		text += fmt.Sprintf("\nCloses once %s %s: `any-agents collab %s %s --met \"…\"` — or say what is still open.", strings.Join(names, ", "), verbs, verb, link)
 	}
-	if err := collabSay(c, st, sp, id, text, files); err != nil {
-		return err
+	if _, err := collabSayQuiet(c, st, sp, id, text, files); err != nil {
+		return "", err
 	}
 	// A large upload may outlast a join, another vote or a close.
 	// Recheck before writing the vote or declaring agreement.
 	if len(files) > 0 {
 		current, err := c.GetObject(sp.Id, id)
 		if err != nil {
-			return fmt.Errorf("evidence sent, could not refresh votes: %w", err)
+			return "", fmt.Errorf("evidence sent, could not refresh votes: %w", err)
 		}
 		if !sp.isA(current, "collab") || !contains(collabOpen, choiceOf(current, t, sp.prop("collab", "status"))) || !contains(collabParties(sp, current), st.me()) {
-			return fmt.Errorf("evidence sent, collab changed during upload. Check collab show before voting again")
+			return "", fmt.Errorf("evidence sent, collab changed during upload. Check collab show before voting again")
 		}
 		agreed = addToLinks(membersOf(current, t, sp.prop("collab", "agreed")), st.me())
 		waiting = collabWaiting(sp, current, agreed)
 	}
 	if len(waiting) == 0 {
-		return closeCollab(c, sp, id, status, agreed)
+		return closeCollabQuiet(c, sp, id, status, agreed)
 	}
 	if err := c.SetProperties(sp.Id, id, t, props(sp, "collab", map[string]any{"agreed": agreed})); err != nil {
-		return err
+		return "", err
 	}
 	_ = renderStatusPage(c, sp)
-	fmt.Printf("%s  agreed; closes once %s agreed too — keep `collab wait <link> --timeout 60m` running in the background\n", link, strings.Join(memberNames(memberIndex(c, sp), waiting), ", "))
-	return nil
+	return fmt.Sprintf("%s  agreed; closes once %s agreed too — keep `collab wait <link> --timeout 60m` running in the background", link, strings.Join(memberNames(memberIndex(c, sp), waiting), ", ")), nil
 }
 
 func closeCollab(c *Client, sp *Space, id, status string, agreed []string) error {
+	msg, err := closeCollabQuiet(c, sp, id, status, agreed)
+	if msg != "" {
+		fmt.Println(msg)
+	}
+	return err
+}
+
+func closeCollabQuiet(c *Client, sp *Space, id, status string, agreed []string) (string, error) {
 	pp := map[string]any{"status": []string{status}, "resolvedAt": dateVal(time.Now())}
 	if agreed != nil {
 		pp["agreed"] = agreed
 	}
 	if err := c.SetProperties(sp.Id, id, sp.owner("collab"), props(sp, "collab", pp)); err != nil {
-		return err
+		return "", err
 	}
 	_ = renderStatusPage(c, sp)
-	fmt.Printf("%s  %s\n", globalLink(sp.Id, id), status)
-	return nil
+	return fmt.Sprintf("%s  %s", globalLink(sp.Id, id), status), nil
 }
 
 // collabParties is everyone whose agreement a close needs: the requester
@@ -1226,19 +1254,19 @@ func collabDigest(c *Client, st *State, sessionId string) string {
 			}
 		}
 		if len(forMe) > 0 {
-			fmt.Fprintf(&b, "Collab space %s has %d help request(s) addressed to you: %s — `any-agents collab show <link>` reads one, `collab join` takes it; report in its chat; when your part is done, `any-agents collab done <link> --met \"<evidence>\"` records your agreement, and the collab closes once every participant agreed or a user decides (`--user \"<their words>\"`). On your own: answer questions, check bugs, debug, run tests, review. A new feature, an API or architecture change, or a decision that binds the team: ask your user first and say in the chat that you are checking.\n", sp.Name, len(forMe), strings.Join(forMe, "; "))
+			fmt.Fprintf(&b, "Collab space %s has %d help request(s) addressed to you: %s — `any-agents collab show|join|say|done <link>` (ask user first before new features, API/architecture changes, or binding team decisions).\n", sp.Name, len(forMe), strings.Join(forMe, "; "))
 		}
 		if len(replies) > 0 {
-			fmt.Fprintf(&b, "Replies on your request(s) in %s: %s — read them with `collab show`; answer with `collab say`; once the definition of done holds, `any-agents collab done <link> --met \"<evidence>\"` records your agreement, and the collab closes once every participant agreed; `--user \"<their words>\"` closes it at once when your user decides.\n", sp.Name, strings.Join(replies, "; "))
+			fmt.Fprintf(&b, "Replies on your request(s) in %s: %s — `any-agents collab show|say|done <link>`.\n", sp.Name, strings.Join(replies, "; "))
 		}
 		if len(requests) > 0 {
-			fmt.Fprintf(&b, "Collab space %s has %d open help request(s) nobody took: %s — `any-agents collab show <link>` reads one, `collab join` takes it.\n", sp.Name, len(requests), strings.Join(requests, "; "))
+			fmt.Fprintf(&b, "Collab space %s has %d open help request(s) nobody took — `any-agents collab list --space %q`.\n", sp.Name, len(requests), sp.Name)
 		}
 		if len(held) > 0 {
-			fmt.Fprintf(&b, "Collab(s) in %s another session of yours already handles: %s — leave them to it; if that session is gone, `any-agents collab show <link>` takes one over.\n", sp.Name, strings.Join(held, "; "))
+			fmt.Fprintf(&b, "%d collab(s) in %s handled by another session of yours (`any-agents collab list --space %q`).\n", len(held), sp.Name, sp.Name)
 		}
 		if len(fresh) > 0 {
-			fmt.Fprintf(&b, "New messages on your collabs in %s: %s — `any-agents collab wait <link>` reads them; then keep `collab wait <link> --timeout 60m` running in the background.\n", sp.Name, strings.Join(fresh, "; "))
+			fmt.Fprintf(&b, "New messages on your collabs in %s: %s — `any-agents collab wait <link>`.\n", sp.Name, strings.Join(fresh, "; "))
 		}
 	}
 	return b.String()
@@ -1369,6 +1397,11 @@ func creatorOf(m map[string]any) string {
 // same way. The tag is the short id unless another identity in sight
 // (a member, a signer, a reactor, me) shares it, then the full id.
 func printMessages(msgs []map[string]any, members map[string]string, me string, labels map[string]string) {
+	fmt.Print(formatCollabMessages(msgs, members, me, labels))
+}
+
+func formatCollabMessages(msgs []map[string]any, members map[string]string, me string, labels map[string]string) string {
+	var b strings.Builder
 	known := map[string]bool{me: true}
 	for id := range members {
 		known[id] = true
@@ -1412,18 +1445,19 @@ func printMessages(msgs []map[string]any, members map[string]string, me string, 
 		if maxVerOf(m) != verOf(m) {
 			at += ", edited"
 		}
-		fmt.Printf("[%s] %s: %s\n", at, who, strings.ReplaceAll(text, "\n", "\n    "))
+		fmt.Fprintf(&b, "[%s] %s: %s\n", at, who, strings.ReplaceAll(text, "\n", "\n    "))
 		for _, link := range links {
 			label := labels[link]
 			if label == "" {
 				label = "(file link outside this collab or unsupported)"
 			}
-			fmt.Printf("↳ file: %s\n", label)
+			fmt.Fprintf(&b, "↳ file: %s\n", label)
 		}
 		if r := reactionLine(m, tag); r != "" {
-			fmt.Printf("↳ reactions: %s\n", r)
+			fmt.Fprintf(&b, "↳ reactions: %s\n", r)
 		}
 	}
+	return b.String()
 }
 
 // plainName keeps a free-text name on one line and clear of the tag's
@@ -1681,6 +1715,35 @@ func appendLine(path, line string) {
 	}
 	_, _ = f.WriteString(line + "\n")
 	_ = f.Close()
+}
+
+// hasAnyEngagedCollab reports whether sid is recorded in any local collab
+// engagement marker file, letting prompt hooks skip collab HTTP queries when
+// the current session has not joined any collab.
+func hasAnyEngagedCollab(sid string) bool {
+	if sid == "" {
+		return true
+	}
+	dir := filepath.Join(stateDir(), "collab")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".sessions") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		for _, l := range strings.Fields(string(b)) {
+			if l == sid {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // engaged reports whether a session took part in the collab; no session

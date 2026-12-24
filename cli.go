@@ -99,11 +99,19 @@ func spaceOf(st *State, flag string) *Space {
 
 // catchUp re-ensures a collab space set up by an older binary on first
 // use, so a property added since (a vote, say) is known before it is
-// read or written.
+// read or written. For mp.*-only spaces (no agents/v1 app root), adopt
+// existing bundles and ensure only hidden Connect companions (S2/S3).
 func catchUp(st *State, sp *Space) {
 	if sp.Kind == kindCollab && sp.SetupVersion != setupVersion {
-		if err := ensureSpaceSetup(NewClient(), sp); err != nil {
-			fmt.Fprintf(os.Stderr, "any-agents: %s: setup: %v\n", sp.Name, err)
+		c := NewClient()
+		if sp.has("app") {
+			if err := ensureSpaceSetup(c, sp); err != nil {
+				fmt.Fprintf(os.Stderr, "any-agents: %s: setup: %v\n", sp.Name, err)
+			}
+		} else {
+			if err := adoptMultimemSpaceBundles(c, sp); err != nil {
+				fmt.Fprintf(os.Stderr, "any-agents: %s: adopt: %v\n", sp.Name, err)
+			}
 		}
 	}
 }

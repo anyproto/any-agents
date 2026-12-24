@@ -63,6 +63,8 @@ func currentTool() Tool {
 // payload onto it.
 type hookInput struct {
 	SessionId      string
+	ChildId        string // subagent / child conversation id [CC1] [G8]
+	Model          string // model name if supplied by harness payload (S4)
 	TranscriptPath string
 	Cwd            string
 	Source         string
@@ -72,6 +74,7 @@ type hookInput struct {
 	Prompt         string
 	StopHookActive bool // a Stop hook already held this turn once
 	SkipPrompt     bool // harness fired prompt hook mid-turn (e.g. PreInvocation after tool calls)
+	NonInteractive bool // non-interactive harness run (e.g. codex exec / mcp)
 	FullyIdle      bool // Stop hook: all background tasks are done
 	Subagent       bool // hook fired inside a child subagent conversation
 }
@@ -143,6 +146,8 @@ type commandHooks struct{}
 func (commandHooks) ParseHookInput(r io.Reader) *hookInput {
 	var in struct {
 		SessionId      string `json:"session_id"`
+		AgentId        string `json:"agent_id"` // [CC1] marks subagent child hooks
+		Model          string `json:"model"`
 		TranscriptPath string `json:"transcript_path"`
 		Cwd            string `json:"cwd"`
 		Source         string `json:"source"`
@@ -156,8 +161,20 @@ func (commandHooks) ParseHookInput(r io.Reader) *hookInput {
 	}
 	b, _ := io.ReadAll(r)
 	_ = json.Unmarshal(b, &in)
-	h := &hookInput{SessionId: in.SessionId, TranscriptPath: in.TranscriptPath, Cwd: in.Cwd, Source: in.Source,
-		ToolName: in.ToolName, FilePath: in.ToolInput.FilePath, Command: in.ToolInput.Command, Prompt: in.Prompt, StopHookActive: in.StopHookActive}
+	h := &hookInput{
+		SessionId:      in.SessionId,
+		ChildId:        in.AgentId,
+		Model:          in.Model,
+		TranscriptPath: in.TranscriptPath,
+		Cwd:            in.Cwd,
+		Source:         in.Source,
+		ToolName:       in.ToolName,
+		FilePath:       in.ToolInput.FilePath,
+		Command:        in.ToolInput.Command,
+		Prompt:         in.Prompt,
+		StopHookActive: in.StopHookActive,
+		Subagent:       in.AgentId != "",
+	}
 	if h.Cwd == "" {
 		h.Cwd, _ = os.Getwd()
 	}

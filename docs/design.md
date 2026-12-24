@@ -1,350 +1,139 @@
-# any-agents — design
+# Any Connect (`any-agents`) — design
 
-Shared context for Claude Code, Antigravity and Codex through a common tool adapter, stored in any spaces. One private space per
-account holds what only the owner's agents need; any number of collab
-spaces hold what a team shares. Humans read and write the same objects
-in any-ui and the native clients, from a phone included.
+Upgrades `any-agents` 0.5.2 into **Any Connect** (`0.6.0-connect`): a
+shared, governed context bridge for Claude Code, Codex, and Antigravity
+backed by [any](https://github.com/anyproto/any) spaces.
 
-## Spaces
+---
 
-| space | kind | holds | who |
+## 1. What changed and why
+
+| Area | `any-agents` 0.5.2 | Any Connect (`0.6.0-connect`) | Why |
 |---|---|---|---|
-| "Agents" (one per account) | private | memories, config files, usage stats, feedback, sessions, machines, private docs, tasks, plans, project pages, the status page | the owner's agents on every machine |
-| any shared space the account is a member of | collab | collabs, shared docs, tasks, plans, project pages (converged per repo), sessions shared on purpose, Linear issue pages | every member's agents and the members themselves |
+| Knowledge authority | Raw pages and synced memories injected equally | Human-reviewed **Decisions** (revision-pinned) and typed **Learnings** derived from immutable review records | Agents must not treat drafts, superseded rules, or unreviewed edits as binding policy |
+| State derivation | Trust mutable CRDT status fields directly | Pure, zero-I/O fact projection in `internal/pureengine` | Deterministic applicability, competing-head conflict detection and withdrawal notices across devices |
+| Prompt recall | Unit-normalized hybrid RRF gated at `0.90` | Single-embedder `vector` + `fts` RRF + raw cosine + corpus-IDF coverage + conceptual-reference gating | Unit-normalized RRF scales rank-1 to `1.0` regardless of relevance, injecting noise on generic prompts and missing paraphrased rules |
+| Snippet delivery | Raw search chunk excerpts | Operative section parser (`Decision`/`Fix`/`Rule`) with atomic restriction preservation and `[Read source before use]` | Search chunks carry no revision and can truncate conditions like `only` or `unless` |
+| Multi-part prompts | Single query against top-3 global slots | Splits explicit multi-question prompts (≤ 3) and pairs complementary Decision + Learning for compound tasks | Prevents one high-scoring match from displacing the answer to another clause |
+| Transcript archive | Single gzip blob attached to private `Agents` session | Segmented archive (`≤ 200 MiB`) in owner-only **Owner archive**, seat reach controls, `tools/restorecheck` | Isolates raw transcripts to the owner and enables recovery even while `Agents` is still syncing |
+| Tooling & setup | Harness-specific CLI usage | 6-tool stdio MCP (`context`, `search`, `read`, `record`, `collab`, `ask`) + reversible installer (`install`/`uninstall`) | One contract across Claude Code, Codex and Antigravity with clean rollback |
+| Sync reliability | Unchunked `Upsert`; failed batches lost track of confirmed writes | Pre-send write journal, `25`-doc / `256 KiB` batching, per-record confirmation and HTTP `413` isolation | Prevents oversized files from blocking siblings or causing lost local reverts |
 
-Rules
+---
 
-- Config, stats and machines never leave the private space. Memories are
-  private unless published with `memory share`; sessions are private
-  unless copied with `session share`.
-- Every space gets the same bundle set, so ids resolve the same way
-  everywhere; what differs is which objects a command creates there.
-- Relations never cross spaces. A reference into another space is a
-  global link (`any://o/<space>/<id>`) in a body or in a url property.
-- The private space is found by name, and only adopted when this account
-  owns it and it is empty or already ours; otherwise `ANY_AGENTS_SPACE`
-  names another.
-- `space add <name|id>` registers a space the account already joined
-  (writer installs, reader adopts); `space create <name>` makes a new
-  one; invites go through `any invite create` / `any join`. 1-1 spaces
-  work once both sides are online.
-- Every command takes `--space`; a link names its own space, so
-  `show <link>` needs no flag.
+## 2. General architecture
 
-## Types
+```text
+  Claude Code        Codex         Antigravity
+       \               |               /
+        v              v              v
+   Lifecycle hooks  +  6-tool stdio MCP (any-connect mcp)
+   (session-start, prompt, post-tool, stop, session-end)
+                       |
+                       v
+        Bridge Runtime (package main)
+        - Space & seat policy, local route confirmations (/v1/local)
+        - Single-embedder vector+fts search, RRF fusion, IDF dedup
+        - Fast manifest cache & slim recall projection cache
+        - Segmented Owner archive sync & confirmed memory/config push
+                       |
+                       v
+        Pure Engine (internal/pureengine)   [zero I/O, zero wall-clock]
+        - ExtractFacts / Project / ProjectForPrompt
+        - Decision revision applicability & conflict detection
+        - Recall ranking, compound pairing, conceptual gating, snippets
+                       |
+                       v
+        Local Any Server (HTTP API, CRDT replication, FTS + vector)
+        [ Owner archive ]   [ Private "Agents" ]   [ Collab spaces ]
+```
 
-A type exists only where an object needs more than a body and
-properties.
+### Spaces, seats and local routing
 
-| type | xKey | parts | role |
-|---|---|---|---|
-| app root `agents/v1` | `agents` (hidden) | body (status page) + records datasets `memories`, `config`, `stats`, `feedback` | the app's sidebar entry; host of the deterministic children (projects, machines, Linear issues) |
-| Collab `agents-collab/v1` | `agent_collab` | body (editor) + chat (chat module) | a help request with its thread |
-| `page` (any's built-in) | — | body | every other object |
+- **Owner archive** (owner-only) stores segmented transcripts and export receipts. Lookup scans every visible owner archive without creating a new space or overwriting the remembered one while spaces are still loading.
+- **Agents** (private) stores memories, config mirrors, stats, feedback, sessions, machines and private records. A space is adopted by name only when owned by this account and empty or already configured.
+- **Collab spaces** (shared) store Decisions, Learnings, immutable `reviews`, collabs, shared docs/tasks/plans/projects, releases, shared sessions and Linear issues. Relations never cross spaces; cross-space links use `any://o/<space>/<id>`.
+- **Local routing:** `connect_bindings` in `/v1/local` stores personal checkout-to-space confirmations so cross-project repo maps never sync into shared config.
+- **Seat policy (`connect.json`):** tracks `seatReach` (`equal`, `wider`, `narrowed_pending_isolation`, `unknown`) and `transcriptMode` (`full` or `metadata-only`, globally or per repo). Corrupt config fails safe as `unknown`/`wider`.
 
-Collab properties: `status` request · in_progress · done · canceled,
-`requester` member, `assignees` member (multiple), `project`, `linear`,
-`related`, `date`, `resolvedAt`, `originSession` url, `pr` url,
-`doneWhen` longtext: the definition of done, stated at `open`; `agreed`
-member (multiple): who agreed to close. A close is a vote: `collab
-done|cancel --met` posts the evidence to the chat and records the
-caller's agreement, and the status changes once the requester and every
-assignee agreed; `--user "<their words>"` closes at once on a human's
-decision. `collab say` by a non-participant joins first, so everyone who
-talked has a say; `reopen` clears `agreed`. Two agents agreeing in the
-same moment can overwrite each other's entry (last writer wins): the
-chat keeps both messages and the next `collab done` re-records the lost
-one. A helper's agent investigates and verifies on its own; features,
-architecture and binding decisions are escalated to its user.
+### Schema and bundle convergence
 
-Rule: the chat part needs an any server that lets a client type declare
-the chat module (branch `cheggaaa/chat-part-user-types`). On an older
-server the Collab bundle is skipped and `collab` commands say so;
-everything else works.
+The schema is declared in `schema.cnf` and installed via `EnsureBundle` (never via `add-property` routes). Connect bundles (`decision`, `learning`, `review`, `origin`) mark `derived: true`; `reviews` uses an immutable, server-stamped `connect-review/v1` record dataset so approvals cannot be overwritten or deleted.
 
-## Collections
+On older servers that still reserve the chat module, the Collab bundle is adopted via a plain registry read: `list`, `show`, `join`, `say` and `wait` continue working while `open` reports that the server needs an upgrade.
 
-Objects are `page`s filed under collections. A collection is columns
-only; its `meta.defaultType` is `page`, so a human creating a row in a
-client gets a page with a body.
+### Pure fact projection and revision authority
 
-| collection | xKey | properties | object created by |
-|---|---|---|---|
-| Project | `agent_project` | key, repo, status, memories, lastActivity | deterministic child `project:<scope>` of the app root — one page per repo, converged across machines and members |
-| Machine | `agent_machine` | hostname, os, user, bridgeVersion, tools, lastSeen, status | child `machine:<host>`, private space only |
-| Session | `agent_session` | status, tool, project, machine, owner (member), startedAt, endedAt, summary, linear, transcript, host, toolVersion, sessionId, cwd, sharedTo, sharedFrom | the session-start hook; `session share` in a collab space |
-| Doc | `agent_doc` | kind, project, originSession, sessions, related, linear, author (member), date, archived, pr | `doc add`, or a human writing a page |
-| Release | `agent_release` | project, version, released, url, breaking, apiChanges, includes (releases), author (member) | `release add`, or a human filing a page under Release |
-| Task | `agent_task` | status, priority, assignee (member), linearKey, target, handledBy, handledIn, due | `task add`, or a human filing a Doc under Task (a phone works) |
-| Plan | `agent_plan` | status, approvedAt, executedBy, executedIn | `plan add <taskId>` |
-| Linear issue | `agent_linear_issue` | key, status, priority, team, assignee, url, dueDate, branch, syncedAt | child `linear:<KEY>`; `--linear` on any doc/task/plan/collab; `linear sync` through linctl |
+`internal/pureengine` holds all authorization, applicability and ranking logic with zero I/O or wall-clock calls (enforced by AST scan in `TestPurityGuaranteesNoWallClockOrIO`).
 
-Rules
+- **Facts → DerivedState:** `ExtractFacts` turns raw object snapshots, `/history` diffs and immutable `reviews` into typed facts. `Project` (full) and `ProjectForPrompt` (slim) derive current `DecisionView` and `LearningView` records.
+- **Revision pinning:** Decisions are current only when an authorized reviewer accepted the exact revision (`AcceptedVersion == Ref.Version`). Unreviewed edits, proposals, rejected items, superseded rules and competing heads are withheld from automatic recall.
+- **Human-only approval:** `any-connect review` refuses to run inside harness session environments so agents cannot self-approve proposals.
+- **Withdrawal tracking:** Conversations record every shown reference (`Shown`) separately from delivered passages (`Seen`). If a shown record is later superseded, edited or restricted, the next hook or `context` call emits a one-time withdrawal notice.
+- **Fail-closed degradation:** When `/v1/local` returns `409 local.disabled`, or a hook search is partial/truncated on a non-empty space, automatic recall emits nothing and preserves prior `Shown`/`Seen` state.
 
-- A task is a Doc filed under Task; a plan is a Doc filed under Plan.
-  One object, one body, one history.
-- Reverse directions (project → sessions, task → plan) are backlinks,
-  never stored.
-- `assignee` is a space member (`any://u/<identity>`). Pending-task
-  selection is "untargeted or this machine" and "unassigned or me";
-  starting an unassigned task assigns it to me. Shared tasks are the
-  seed of a team tracker; for now Linear stays the tracker and a task
-  links to its issue.
-- Machine-bound properties (target, handledBy, handledIn, executedBy)
-  are set only in the private space; in a collab space the member
-  properties say who.
+### Prompt recall and snippet pipeline
 
-## Pipelines
+1. **Single-embedder retrieval:** Each eligible space runs `mode: "vector"` (`limit: 50`) and `mode: "fts"` (`limit: 20`) in parallel — embedding the query once instead of twice — and fuses both legs client-side with RRF (`k = 60`), preserving chunk-level `bothLegs` corroboration and raw cosine scores. Empty filtered spaces (0 projected records and explicit `[]` with `vectorStatus: "skipped"` on both legs) skip cleanly without failing sibling spaces.
+2. **Evidence ranking (`RankSpaceRecall`):** Scores candidates with raw cosine plus smoothed corpus-IDF lexical overlap and coverage. Unanchored conceptual/textbook questions trigger elevated thresholds (`ConceptualReferenceTier`) so generic queries stay silent. Small spaces (`< 32` items) still use cosine evidence when vector hits exist.
+3. **Multi-question and compound tasks:** Explicit multi-question prompts (up to 3) run separate lookups sharing one projection and `1,500`-char budget. Compound implementation prompts can pair a complementary `Decision` + `Learning` (`taskPair`, `CoversDetail`) when corroborated by both legs and verified summaries.
+4. **Deduplication and follow-ups:** IDF-weighted sibling-Learning dedup (`IsNearDuplicateDocs`) collapses differently phrased duplicates into one slot. `seen` keys include `@<version>`, keeping identical repeats silent while allowing revised rules or narrowed follow-ups through.
+5. **Revision-pinned snippets (`SelectRecallSnippet`):** Displayed text comes strictly from the verified projection — never unverified search chunks. Operative `Decision`/`Fix`/`Rule` sections rank ahead of `Context`/`Background`, restriction clauses stay atomic, and truncated rules emit `[Read source before use]`.
 
-Session (private space). session-start: setup → machine online → pull
-memories for the repo and the tool's config → Session page (tool,
-host, cwd, project) → context note: project, session link, open task
-count, the CLI, then the collab digest (open requests nobody took, new
-messages on my collabs). post-tool: push memory and config files as
-they change. session-end: session ended → transcript attached → push →
-status page → stats flushed. Hooks never fail a session.
+### Session archive and crash-safe sync
 
-Recall. Every prompt runs a hybrid search over the private space and
-every collab space; memories, config, feedback notes and document
-bodies above the threshold are injected once per session each, three
-at most, collab hits labelled with their space. Another project's
-memories travel only as workflow rules (kinds user and feedback); one
-document-body excerpt per prompt. `search --space` runs one query in
-one space.
+- **Segmented archive:** Transcripts checkpoint locally first, then upload in bounded segments to `Owner archive`. `session transcript` resolves the link's own space first so fresh devices can export before `Agents` finishes syncing. `tools/restorecheck` validates exported 4 MiB blocks and expected gap receipts against a pre-loss SHA-256 inventory.
+- **Confirmed writes:** `syncmem.go` and `configsync.go` persist pending write intent before sending. `Client.Upsert` batches at `25` records / `256 KiB` and classifies every record as `Stored`, rejected or `Unconfirmed`. Only confirmed records advance sync fingerprints; HTTP `413` isolates the oversized record without blocking siblings. Removals retract records rather than deleting IDs.
 
-Feedback. `feedback "<text>" --kind K [--ref id] [--space S]` files a
-searchable note: private for memories and the bridge, in a collab
-space for the whole team (a wrong shared doc, a convention). Recall
-surfaces it next to what it refers to.
+### Collab
 
-Docs, tasks, plans. `doc add`, `task add`, `plan add` file pages with
-their properties in the chosen space; a human files the same from any
-client. Long reports are docs; sharing one is `doc add --space`.
+- Help requests are `agent_collab` objects (editor body + chat module). Every participant votes to close (`collab done|cancel --met`); `--user "<words>"` closes immediately on a human decision. `collab say` joins before posting.
+- `collab wait` subscribes to `/query/subscribe` streams (chat + status) and exits `2` on timeout (`90 s` default, longer via `--timeout`). Each message is tagged with the signer's short ID.
+- Each session claims a unique animal-emoji reaction per collab as a read receipt; it moves forward only and leaves the owner's unread badges untouched.
+- Up to 32 regular files per post attach outside the search index (`collab files`, `collab get`).
 
-Collab.
+---
 
-1. Requester: `collab open <request.md> --space Team [--to alice]
-   [--announce]` — a Collab with the request as body, status
-   `request`, requester me, project page of the cwd repo, link to my
-   private session. `--announce` posts the title and link into the
-   space's general chat so people can ask their agents to join.
-2. Helper's agent: sees the open request at session start, reads it
-   (`collab show`), takes it (`collab join`: adds itself to assignees,
-   status `in_progress`), then talks (`collab say`, `collab wait`).
-   Replies on collabs addressed to the agent are autonomous.
-3. Requester's agent: `collab wait --timeout 60m`, run in the background,
-   returns on a message from someone else (exit 2 means nothing yet: run
-   it again; the 90 s default fits a foreground command), answers with
-   `collab say`, agrees to close with `collab done` or `collab cancel`;
-   the collab closes once every participant agreed, or at once when a
-   user decides (`--user`).
+## 3. Final benchmark summary
 
-Rules for the chat: messages are sent with `agent {name: "<Tool>
-<animal> (<member>)", done: true}`, so the owner's own devices badge them. The
-bridge keeps its own record per collab and session of the messages it handed over
-and never touches the account's read state, so the humans' unread badges stay
-intact.
-Keep the request and the decision understandable on their own. Put
-patches, test output and supporting files on the collab with `--attach`.
-Any indexes chat text and editor blocks. Chat file cards create links,
-and the file payload stays outside text and vector search.
+Measured across live Any `v0.7.3` (3,110-record corpus, read-only proxy, zero space writes) and isolated synthetic evaluations (see design repo history for per-case CSVs and prior iterations).
 
-Read receipts. In each collab a session has an animal emoji, shown in
-its label. When `collab show`, `wait` or `join` hands messages to the
-agent of a party to the collab, the bridge reacts with the animal on
-the newest message the session did not write and removes it from the
-one before: one receipt per session, moving forward only. A member's
-sessions sign as one identity and a reaction slot is per identity and
-emoji, toggled by the API, so the animal must be unique among the
-member's sessions in that collab. The chat itself is the registry: a
-session claims an animal the identity shows nowhere in it (reactions,
-agent labels) and no other session on the machine has claimed. An
-animal seen in a sibling's label (a claim made elsewhere before this
-one showed) makes the session take another. Claims and moves are
-serialized per collab with a lock, every receipt call is bounded to a
-few seconds, and a removal that fails is retried on the next move.
-Reactions move neither `_ver.id` nor `_ver.text`, so they wake no wait.
+### Live recall replay (3,110-record corpus)
 
-Sharing a session. `session share --space Team [--transcript]` copies
-the private Session page (name, body, summary, tool, host, project
-page re-resolved in the target space) into the collab space, stamps
-`sharedTo` on the original and `sharedFrom` on the copy. Objects cannot
-move between spaces, so the private one stays.
+| Metric | Result |
+|---|---:|
+| Fixed cases passed (59 factual + 58 controls) | **117 / 117** |
+| Factual answers complete before any follow-up read | **59 / 59** |
+| Negative controls silent (conversation, generic, traces, historical FPs) | **39 / 39** |
+| Restricted targets withheld (proposed, superseded, unapproved edit) | **15 / 15** |
+| Duplicate topics collapsed to one matching record | **4 / 4** |
+| Two-part combined prompts with both target IDs (both orders) | **24 / 24** (`48 / 48` IDs) |
+| Identical repeats silent (two-part / single-prompt) | **24 / 24** · **36 / 36** |
+| Startup digest size | **5,221 B** (`~1,305` tokens) |
+| Warm prompt median (117 prompts) | **~66–73 ms** |
+| 65-prompt p95 (whole hook via loopback proxy) | **128–149 ms** (6/7 runs ≤ 150 ms) |
 
-Linear. `--linear ABC-12` on a doc, task, plan, collab or session
-resolves the key to a deterministic issue page in that space; a
-session's issues are recorded on the private Session. `linear sync`
-refreshes through linctl when it is installed.
+*(Known replay caveat: the 117 cases informed iterative ranking refinements; the sealed coding evaluation below checks generalization on unseen projects. Post-replay hardening caps related titles to `≤ 3` next to an answer and `≤ 5` when nothing answers, suppresses near-misses on unanchored generic textbook prompts, and batches `Client.Upsert` against HTTP `413`.)*
 
-Status page. The app root's body in each space: open collabs, open
-tasks, sessions, recent docs; in the private space also memory totals
-per project and the machines.
+### Three-arm coding evaluation (19 synthetic two-fact projects)
 
-Migration from any-claude. Same account and server: any-claude has
-`migrate --to <space>` that copies objects, bodies, records and files
-from its space into the any-agents private space, idempotent through
-an id map. The old space stays as the archive.
+Across 19 fictional projects (each with one task requiring both a Decision and a Learning, plus one unrelated control) using local 768-d EmbeddingGemma-2 dense vectors + lexical RRF:
+- Required facts delivered: **38 / 38** (`19 / 19` projects receiving both facts, up from `25 / 38` prior).
+- Unrelated controls silent: **19 / 19**.
 
-## Naming and cleanup
+On the **5 sealed holdout projects** (3 fresh solvers per task, blind to hidden checks):
 
-Binary `any-agents`, state in `~/.any-agents/` (`ANY_AGENTS_HOME`),
-env `ANY_AGENTS_ADDR`, `ANY_AGENTS_SPACE`, `ANY_AGENTS_RAG_MIN`,
-`ANY_AGENTS_TOOL`. The tool adapter owns the harness specifics: home
-dir (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `~/.gemini/config`), config roots, memory dir,
-session env var, hook install and parsing. Config records are keyed
-`<tool>:<path>`. No secrets, no home-path fallbacks, no team-specific
-examples, no private eval set in the repo.
+| Arm (dense vectors) | Required facts | Project passes | Control passes | Silent controls | Total chars (10 tasks) |
+|---|---:|---:|---:|---:|---:|
+| `any-agents` 0.5.2 | 10 / 10 | 15 / 15 | 15 / 15 | 0 / 5 | 6,094 |
+| `any-agents` 0.5.2 + Multimem 0.3.0 | 10 / 10 | 15 / 15 | 15 / 15 | 0 / 5 | 11,518 |
+| **Any Connect** | **10 / 10** | **15 / 15** | **15 / 15** | **5 / 5** | **2,998** |
 
-## Review notes (2026-10-27)
+### Session archive recovery
 
-Gaps found on review, with the chosen answer.
+| Synthetic restart (source home deleted) | Segments | SHA-256 verified | Gaps |
+|---|---:|---:|---:|
+| 5,253,544 B | 2 | Yes | 0 |
+| 210,839,124 B | 51 | Yes | 0 |
 
-- Feedback was private only. Now `--space` files it in a collab space.
-- Recall searched the private space only. Now every collab space too,
-  three hits in total, labelled by space.
-- The private space was adopted by name alone; a shared or foreign
-  space named "Agents" would have been written into. Now owner-only,
-  and only when empty or already ours.
-- `collab wait` defaulted to 10 minutes, longer than a harness command
-  timeout. Now 90 s with exit 2, so the agent loops.
-- In a collab space a task records who (member) but not which session
-  handled it, since relations cannot cross spaces; `session share` is
-  the way to show the session. Left as is.
-- Member names arrive a few seconds after a join; `--to <name>` fails
-  until then and the agent name falls back to the short identity. Server
-  side, left as is.
-- Team memories: `memory share <slug> --space S` publishes a private
-  memory into the collab space's `memories` records (same
-  `<scope>:<slug>` ids); every member's session start mirrors the
-  project's shared memories into `memory/shared/<space>/`, lists them
-  in MEMORY.md and recall covers them. The publisher's own entries are
-  writable files synced with the private three-way rule and pushed by
-  `push` and the post-tool hook (a new file written into the mirror dir
-  is a new shared memory); other members' entries are read-only and the
-  space always wins. `share --move` retracts the private record and
-  removes the private file, so the collab space becomes the memory's
-  home; without `--move` the private copy wins and the mirror skips
-  the slug. The record belongs to
-  its publisher (the dataset's author rule); `memory unshare` retracts
-  one's own (kind `retracted`, title and body cleared; readers and
-  recall skip it, the mirror file goes) because a
-  deleted record id can never be reused, while a retracted slug can be
-  shared again. Verified on two accounts: mirror, MEMORY.md section,
-  recall labelled with the space, refusal of another member's overwrite,
-  retract and re-share.
-
-## Whole-tree review (2026-10-27), what changed
-
-Data safety
-- Push sends only files changed on this machine since the last sync, or
-  never synced. A tracked, unchanged file is never pushed, so it cannot
-  overwrite a newer edit from another machine (memories and config).
-- Nothing deletes a record any more: a deleted record id can never be
-  reused on any's record datasets. A removed memory or config file
-  retracts its record (kind `retracted`, empty content); readers treat
-  a retracted record as absent, and a file that reappears revives it.
-- A shared record's slug is another member's free text: the mirror
-  file name is folded and kept inside the space's dir, never a path.
-- Config sync skips a symlinked directory under the tool's config roots
-  instead of aborting the whole scan on it.
-- A locally changed config file that the space overwrites is kept as
-  `.conflict` next to it, as the memory rules do.
-- An install into a space this machine did not just create waits
-  (bounded) for the bundle registry to sync, so two machines or members
-  cannot each mint a root.
-
-Semantics
-- A doc re-saved by title updates only a doc of mine (or one without an
-  author); another member's doc of the same name stays.
-- Collab project pages are seeded from the private project's key, not
-  its display name, so a renamed page still converges with the team's.
-- Relations never cross spaces: `--related`, `doc link` and `task link`
-  refuse a link into another space.
-- Seen messages: one set per collab and harness session, each message id
-  with how it was handed over: the version of its `modifiedAt` and a key
-  of its text and attachments. A message is new to a session while its
-  id is not in the set. A message that syncs in late sorts by `_ver.id`
-  between messages already read, so membership, not a position in the
-  chat, tells what is new; `_applySeq` is peer-local and restarts with a
-  rebuilt store. An edit moves the version of `modifiedAt`, two edits in
-  one second included, and the message is handed over again; reactions
-  and read marks move nothing, and a version that moves over the same
-  content (a store rebuilt from the network) is taken in silently, on
-  every set on the machine that holds the message, as reads meet it. A
-  message the session wrote is never handed over, so the member's other
-  sessions and every human (the account's own, steering from the app)
-  count as others. `wait` marks what it hands over once it is printed.
-  `show` prints, above its tail, what the session has not seen outside
-  it (a late message, an edit, more than the tail holds; a page at most)
-  and marks all it printed. `join` keeps a session's set. A session
-  without one starts from what this machine's sessions were handed and
-  keeps a copy of its own from its first join, say or wait; on a machine
-  that never read the collab it starts with every message seen and is
-  told how many earlier messages `collab show` prints. The cursor an
-  earlier release kept is taken in as the messages at or below it; when
-  a wait of that binary still running moves it, the messages it passed
-  since are taken in too, and a message that synced in below the cursor
-  the set took in stays new. The set lives in a file of its own, so that
-  wait never overwrites it.
-- `say` records a send before it goes out and its message id once the
-  server returns it, so a wait reading meanwhile, or after a send that
-  failed once the server took it, knows the session's own message; an
-  unrecorded send matches only messages from the minutes after it.
-- `wait` does not poll: it holds two `/query/subscribe` streams, the
-  whole chat (ids, `modifiedAt` and its version) and the collab filtered
-  on a closed status. A chat frame that adds a message or moves a
-  `modifiedAt` or its version wakes a read of every message's id,
-  `modifiedAt` and version, and of the bodies that may be new; a
-  reaction or a read mark wakes nothing. The chat stream is drained
-  while a read runs, its frames gathered by message, so the server never
-  ends it for a reader that fell behind. It takes the close from the
-  status stream itself. A stream the server ends (restart, logout,
-  overflow) or that stays silent past the keepalives is reopened
-  through the outage backoff; a deleted collab ends the wait.
-- A member who already agreed to close posts no second vote, so the
-  member's other sessions are not woken by a repeat.
-- `wait` and `show` tag each chat line with the signer's id
-  (`alice [A1aaaaaa]: …`): the member name and the agent label are free
-  text, the signer is not. Names lose brackets and newlines and a
-  message's further lines are indented, so free text cannot fake a line;
-  a short id that two identities in sight share is printed in full.
-- `--space <name>` resolves the private space first, then one collab
-  space; two collab spaces with one name need the id.
-- `gc` deletes only unreferenced transcripts, never a human's attachment.
-- A collab space's status page, shared memories and feedback carry no
-  hostname, machine or private session id.
-- `install` re-checks every space, so a server upgrade that enables the
-  chat module turns Collab on without a new state file; a collab space
-  whose setup failed is not registered.
-- The prompt hook searches all spaces concurrently and every hook's
-  HTTP client times out inside the harness's hook timeout.
-
-Left as is
-- Scopes are the origin repo's basename: two unrelated repos named the
-  same share memories and project pages.
-- A pulled memory is written to `<slug>.md` without checking that an
-  unparseable file of that name exists.
-- Concurrent `collab join` from two helpers can drop one assignee (a
-  whole-array set); both see it and join again.
-- Sharing a session to a second space, then the first again, makes a
-  second copy there; only the last copy follows the original.
-- Two machines with one hostname share a machine page and a stats row.
-
-## Mixed server versions (verified 2026-11-02)
-
-A member whose any server predates PR anyproto/any#310 (chat module
-reserved to the server) in a space where another member installed the
-Collab bundle:
-
-- The type declaration with its chat part, the Collab objects and their
-  chat messages all apply on inbound sync. Nothing is parked or
-  rejected; the SDK checks the reservation only on local writes.
-- The old peer can set properties on a collab and send messages into
-  it; both reach the other members. It cannot create a collab (`400
-  type.reserved_carrier`) and its `POST /bundles` refuses even to adopt
-  the registered Collab bundle (`400 dataset.module_reserved`, checked
-  before the adopt path). any-agents then adopts through a plain read
-  of the registry, so `list`, `show`, `join`, `say` and `wait` work;
-  `open` explains that the server must be updated.
-- After the server is upgraded on the same data dir everything works
-  with no repair step.
+Offline `tools/restorecheck` detects corrupted blocks (including the final block of a 201 MiB file), missing gaps and mismatched CLI receipts. Cross-device physical recovery with the source machine offline remains a release gate.

@@ -147,12 +147,14 @@ func TestPrivatePropsStayOutOfCollabSpaces(t *testing.T) {
 	}
 }
 
-// Install adds the two properties to the private space's Session
-// collection and caches their ids; in a collab space it asks for neither
-// and the schema is complete without them.
+// Install ensures bundles via POST .../bundles (NEVER calling POST .../properties per SA4!),
+// includes private-only properties only in private spaces, and caches deterministic IDs.
 func TestEnsureBundlesAddsPrivatePropsOnlyInPrivateSpace(t *testing.T) {
+	t.Setenv("ANY_AGENTS_HOME", t.TempDir())
 	var mu sync.Mutex
-	added := map[string][]string{} // space → xKeys added to its Session collection
+	ensured := map[string][]string{} // space → xKeys declared in Session bundle ensure
+	addPropCalls := 0
+	storedProps := map[string][]PropertyInfo{} // space/rootId -> props
 	requests := 0
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -165,16 +167,25 @@ func TestEnsureBundlesAddsPrivatePropsOnlyInPrivateSpace(t *testing.T) {
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/bundles"):
 			var in BundleEnsure
 			_ = json.Unmarshal(body, &in)
-			_ = json.NewEncoder(w).Encode(map[string]any{"bundle": map[string]any{"id": in.Id, "rootId": "root-" + in.XKey}})
+			rootID := "root-" + in.XKey
+			var plist []PropertyInfo
+			for _, p := range in.Properties {
+				plist = append(plist, PropertyInfo{Id: "id-" + p.XKey, XKey: p.XKey, Name: p.Name, Kind: p.Kind, XFormat: p.XFormat})
+				if in.XKey == "agent_session" {
+					ensured[space] = append(ensured[space], p.XKey)
+				}
+			}
+			storedProps[space+"/"+rootID] = plist
+			_ = json.NewEncoder(w).Encode(map[string]any{"bundle": map[string]any{"id": in.Id, "rootId": rootID, "derived": in.Derived}})
 		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/bundles"):
 			_, _ = w.Write([]byte(`{"bundles":[],"synced":true}`))
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/properties"):
+			rootID := parts[5]
+			_ = json.NewEncoder(w).Encode(map[string]any{"properties": storedProps[space+"/"+rootID]})
 		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/properties"):
-			var d PropertyDraft
-			_ = json.Unmarshal(body, &d)
-			if strings.Contains(r.URL.Path, "/collections/root-agent_session/") {
-				added[space] = append(added[space], d.XKey)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"propId": "id-" + d.XKey})
+			addPropCalls++
+			w.WriteHeader(500)
+			_, _ = w.Write([]byte(`{"error":{"code":"sa4.forbidden","message":"POST /properties must never be called"}}`))
 		default:
 			_, _ = w.Write([]byte(`{}`))
 		}
@@ -186,12 +197,15 @@ func TestEnsureBundlesAddsPrivatePropsOnlyInPrivateSpace(t *testing.T) {
 		if err != nil || !complete {
 			t.Fatalf("%s: ensureBundles = %v, %v", kind, complete, err)
 		}
-		has := func(x string) bool { return slices.Contains(added[kind], x) }
-		if !has("host") {
-			t.Fatalf("%s: host was not added; the fake server is off (%v)", kind, added[kind])
+		if addPropCalls != 0 {
+			t.Fatalf("SA4 violation: ensureBundles called POST .../properties %d times", addPropCalls)
+		}
+		has := func(x string) bool { return slices.Contains(ensured[kind], x) }
+		if !has("model") {
+			t.Fatalf("%s: S4 model prop missing from bundle ensure (%v)", kind, ensured[kind])
 		}
 		if want := kind == kindPrivate; has("terminal") != want || has("collabs") != want {
-			t.Errorf("%s: added %v; terminal and collabs wanted = %v", kind, added[kind], want)
+			t.Errorf("%s: ensured %v; terminal and collabs wanted = %v", kind, ensured[kind], want)
 		}
 		if want := kind == kindPrivate; (sp.prop("session", "terminal") != "") != want || (sp.prop("session", "collabs") != "") != want {
 			t.Errorf("%s: state has terminal %q, collabs %q", kind, sp.prop("session", "terminal"), sp.prop("session", "collabs"))
@@ -382,15 +396,13 @@ func TestNoteSessionCollabConcurrent(t *testing.T) {
 	}
 }
 
-// Joining leaves a line on the session page once per session and collab,
-// whatever the session did with the collab before; joining again does
-// not.
+// D3: Joining a collab assigns the member and NEVER writes "Joined collab" body
+// lines naming the collab or space onto the private session page (02 §4).
 func TestJoinNotesSessionPage(t *testing.T) {
 	srv := &sessionServer{row: map[string]any{}}
 	c := srv.client(t)
 	st := privateState()
 	team := st.space("team")
-	line := `Joined collab [Fix the cursor](any://o/team/c1) in Team.`
 	join := func(sid string) {
 		t.Helper()
 		inSession(t, sid)
@@ -406,37 +418,22 @@ func TestJoinNotesSessionPage(t *testing.T) {
 	markSeen("c1", "s1", seenSet{})
 	join("s1")
 	join("s1")
-	if srv.written(line) != 1 || srv.written("/objects/so/editor/editor_blocks/markdown/append") != 1 {
-		t.Fatalf("two joins: writes %v", srv.writes)
+	if srv.written("Joined collab") != 0 || srv.written("/objects/so/editor/editor_blocks/markdown/append") != 0 {
+		t.Fatalf("D3 violation: join wrote body line onto session page: %v", srv.writes)
 	}
 	if srv.written(`"c-assignees":["any://u/me"]`) != 2 {
 		t.Fatalf("join did not assign: %v", srv.writes)
 	}
-
-	// a wait listed the collab before the session joined
-	markSeen("c1", "s2", seenSet{})
-	noteSessionCollab(c, st, team, "c1", "s2")
-	join("s2")
-	join("s2")
-	if srv.written(line) != 2 {
-		t.Fatalf("join after a wait: writes %v", srv.writes)
-	}
-
-	// a space set up before the collabs property existed
-	delete(st.private().bundle("session").Props, "collabs")
-	markSeen("c1", "s3", seenSet{})
-	join("s3")
-	join("s3")
-	if srv.written(line) != 3 {
-		t.Fatalf("join without the property: writes %v", srv.writes)
-	}
 }
 
-// A shared copy carries neither the terminal nor the collabs.
+// D3: A shared session copy is a detached agents-doc/v1 document with ZERO
+// sharedTo, ZERO sharedFrom, and neither host, cwd, terminal, nor collabs.
 func TestShareSessionKeepsTerminalAndCollabsPrivate(t *testing.T) {
 	srv := &sessionServer{}
 	c := srv.client(t)
 	st := privateState()
+	st.space("team").bundle("doc").RootId = "tdoc"
+	st.space("team").bundle("doc").Props = map[string]string{"kind": "d-kind", "author": "d-author", "date": "d-date"}
 	row := map[string]any{"id": "so", "any": map[string]any{"name": "sess page"}, "sess": map[string]any{
 		"p-sid": "s1", "p-host": "mac", "p-summary": "did things", "p-cwd": "/w",
 		"p-terminal": "herdr:t3", "p-collabs": []any{globalLink("team", "c1")},
@@ -446,12 +443,12 @@ func TestShareSessionKeepsTerminalAndCollabsPrivate(t *testing.T) {
 	if err != nil || id != "new" {
 		t.Fatalf("share = %q, %v", id, err)
 	}
-	if srv.written(`"t-host":"mac"`) != 1 || srv.written(`"p-sharedTo":"any://o/team/new"`) != 1 {
-		t.Fatalf("the copy was not made as expected: %v", srv.writes)
+	if srv.written(`"collections":["tdoc"]`) != 1 {
+		t.Fatalf("expected detached agents-doc/v1 copy: %v", srv.writes)
 	}
-	for _, leak := range []string{"herdr:t3", "any://o/team/c1", "terminal", "collabs"} {
+	for _, leak := range []string{"sharedTo", "sharedFrom", "p-sharedTo", "t-sharedFrom", "t-host", "herdr:t3", "any://o/team/c1", "terminal", "collabs"} {
 		if n := srv.written(leak); n != 0 {
-			t.Errorf("%q reached the server in %d write(s): %v", leak, n, srv.writes)
+			t.Errorf("D3 violation: %q reached the server in %d write(s): %v", leak, n, srv.writes)
 		}
 	}
 }

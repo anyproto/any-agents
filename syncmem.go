@@ -1,9 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -91,6 +94,9 @@ func syncStateName(memDir string) string {
 	return "mem-" + filepath.Base(filepath.Dir(memDir))
 }
 
+// memRecordHash is the hash a private memory file has when it matches the record.
+func memRecordHash(r map[string]any) string { return contentHash(renderMemFile(memItemFromRecord(r))) }
+
 // pullMemory mirrors the remote scope into the project's memory dir.
 // Remote wins over locally-unchanged files; locally-changed files are
 // left for push; genuine two-sided conflicts resolve newest-wins with a
@@ -110,6 +116,7 @@ func pullMemory(c *Client, sp *Space, projectDir string, allowDeletions bool, sh
 	if err != nil {
 		return 0, err
 	}
+	ss.settle(remote, memRecordHash)
 	bumpStat("pulls", 1)
 	if len(remote) > 0 {
 		if err := os.MkdirAll(memDir, 0o755); err != nil {
@@ -122,7 +129,7 @@ func pullMemory(c *Client, sp *Space, projectDir string, allowDeletions bool, sh
 		if err := os.WriteFile(filepath.Join(memDir, file), []byte(content), 0o644); err != nil {
 			return err
 		}
-		ss.Records[id] = &SyncEntry{File: file, Hash: contentHash(content), RemoteUpdatedAt: updatedAt}
+		ss.track(id, file, contentHash(content), updatedAt)
 		return nil
 	}
 	for id, r := range remote {
@@ -151,7 +158,7 @@ func pullMemory(c *Client, sp *Space, projectDir string, allowDeletions bool, sh
 		default:
 			indexFiles[id] = l.file
 			if l.hash == wantHash {
-				ss.Records[id] = &SyncEntry{File: l.file, Hash: wantHash, RemoteUpdatedAt: updatedAt}
+				ss.track(id, l.file, wantHash, updatedAt)
 				continue
 			}
 			localChanged := !hasState || l.hash != s.Hash
@@ -290,7 +297,7 @@ func pullSharedMemory(c *Client, st *State, projectDir string) []SharedSet {
 	private, _ := scanMemoryDir(memDir, scope)
 	var out []SharedSet
 	for _, sp := range st.collabs() {
-		if !sp.ready() {
+		if !sp.ready() || !sp.has("app") {
 			continue
 		}
 		remote, err := fetchScope(c, sp, scope)
@@ -305,6 +312,7 @@ func pullSharedMemory(c *Client, st *State, projectDir string) []SharedSet {
 			fmt.Fprintf(os.Stderr, "any-agents: shared memories %s: %v\n", sp.Name, err)
 			continue
 		}
+		ss.settle(remote, sharedRecordHash(sp))
 		tracked := map[string]bool{}
 		for _, s := range ss.Records {
 			tracked[s.File] = true
@@ -388,6 +396,11 @@ func pullSharedMemory(c *Client, st *State, projectDir string) []SharedSet {
 	return out
 }
 
+// sharedRecordHash is memRecordHash for the files that mirror a team space.
+func sharedRecordHash(sp *Space) func(map[string]any) string {
+	return func(r map[string]any) string { return contentHash(renderSharedMemFile(memItemFromRecord(r), sp.Name)) }
+}
+
 // syncOwnShared brings one of this member's own shared memories down with
 // the private three-way rule: remote wins over an unchanged file, a
 // changed file waits for push, two-sided edits newest-wins with a
@@ -398,7 +411,7 @@ func syncOwnShared(ss *SyncState, id, target, want string, updatedAt float64, sc
 	write := func() {
 		_ = os.Chmod(target, 0o644)
 		if err := os.WriteFile(target, []byte(want), 0o644); err == nil {
-			ss.Records[id] = &SyncEntry{File: file, Hash: wantHash, RemoteUpdatedAt: updatedAt}
+			ss.track(id, file, wantHash, updatedAt)
 		}
 	}
 	cur, err := parseMemFile(target, scope)
@@ -409,7 +422,7 @@ func syncOwnShared(ss *SyncState, id, target, want string, updatedAt float64, sc
 	_ = os.Chmod(target, 0o644) // mirrored read-only before it was synced as own
 	curHash := contentHash(renderSharedMemFile(cur, space))
 	if curHash == wantHash {
-		ss.Records[id] = &SyncEntry{File: file, Hash: wantHash, RemoteUpdatedAt: updatedAt}
+		ss.track(id, file, wantHash, updatedAt)
 		return
 	}
 	s, hasState := ss.Records[id]
@@ -442,7 +455,7 @@ func pushSharedMemory(c *Client, st *State, projectDir string) error {
 	origin := shortId(st.Identity)
 	var firstErr error
 	for _, sp := range st.collabs() {
-		if !sp.ready() {
+		if !sp.ready() || !sp.has("app") {
 			continue
 		}
 		dirName := sharedDirName(sp)
@@ -456,7 +469,7 @@ func pushSharedMemory(c *Client, st *State, projectDir string) error {
 			return err
 		}
 		var records []UpsertRecord
-		files := map[string]string{}
+		sent := map[string]*SyncEntry{}
 		for _, e := range entries {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
 				continue
@@ -470,25 +483,27 @@ func pushSharedMemory(c *Client, st *State, projectDir string) error {
 				fmt.Fprintf(os.Stderr, "any-agents: skip %s: %v\n", p, err)
 				continue
 			}
-			if s, ok := ss.Records[item.Id()]; ok && s.Hash == contentHash(renderSharedMemFile(item, sp.Name)) {
+			hash := contentHash(renderSharedMemFile(item, sp.Name))
+			if s, ok := ss.Records[item.Id()]; ok && s.Hash == hash {
 				continue
 			}
 			records = append(records, item.upsertRecord(origin))
-			files[item.Id()] = e.Name()
+			sent[item.Id()] = &SyncEntry{File: e.Name(), Hash: hash}
 		}
 		if len(records) == 0 {
 			continue
 		}
-		res, err := c.Upsert(sp.Id, sp.owner("app"), sp.coll(dsMemories), records)
+		res, err := ss.upsert(c, sp, dsMemories, records, sent)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
-			continue
+			if !isPayloadTooLarge(err) {
+				continue
+			}
+			reportTooLarge("shared push", res)
 		}
-		rejected := map[string]bool{}
 		for _, rej := range res.Rejections {
-			rejected[rej.Id] = true
 			hint := ""
 			if strings.Contains(rej.Reason, "author") {
 				hint = " — published by another member"
@@ -504,10 +519,9 @@ func pushSharedMemory(c *Client, st *State, projectDir string) error {
 			}
 			continue
 		}
-		for id, file := range files {
-			if r, ok := remote[id]; ok && !rejected[id] {
-				ss.Records[id] = &SyncEntry{File: file,
-					Hash: contentHash(renderSharedMemFile(memItemFromRecord(r), sp.Name)), RemoteUpdatedAt: recordFloat(r, "updatedAt")}
+		for id, e := range sent {
+			if r, ok := remote[id]; ok && res.Stored[id] {
+				ss.track(id, e.File, sharedRecordHash(sp)(r), recordFloat(r, "updatedAt"))
 			}
 		}
 		if err := ss.save(); err != nil {
@@ -515,6 +529,12 @@ func pushSharedMemory(c *Client, st *State, projectDir string) error {
 		}
 	}
 	return firstErr
+}
+
+func reportTooLarge(what string, res *UpsertResult) {
+	for _, id := range slices.Sorted(maps.Keys(res.Unconfirmed)) {
+		fmt.Fprintf(os.Stderr, "any-agents: %s %s: %s, it stays on this machine\n", what, id, res.problem(id))
+	}
 }
 
 // pushMemory upserts every parseable local memory file (the server skips
@@ -540,23 +560,31 @@ func pushMemory(c *Client, sp *Space, projectDir string) error {
 	if err != nil {
 		return err
 	}
+	ss.settle(remoteBefore, memRecordHash)
 	var records []UpsertRecord
+	sent := map[string]*SyncEntry{}
 	for id, l := range local {
-		if r, ok := remoteBefore[id]; ok {
-			if l.hash == contentHash(renderMemFile(memItemFromRecord(r))) {
-				continue
-			}
+		if r, ok := remoteBefore[id]; ok && l.hash == memRecordHash(r) {
+			continue
 		}
 		if st, tracked := ss.Records[id]; tracked && st.Hash == l.hash {
 			continue // unchanged here; the remote moved on
 		}
 		records = append(records, l.item.upsertRecord(origin))
+		sent[id] = &SyncEntry{File: l.file, Hash: l.hash}
 	}
+	var stored map[string]bool
+	var pushErr error
 	if len(records) > 0 {
-		res, err := c.Upsert(sp.Id, sp.owner("app"), sp.coll(dsMemories), records)
+		res, err := ss.upsert(c, sp, dsMemories, records, sent)
 		if err != nil {
-			return err
+			if !isPayloadTooLarge(err) {
+				return err
+			}
+			pushErr = err
+			reportTooLarge("push", res)
 		}
+		stored = res.Stored
 		bumpStat("memSynced", res.Created+res.Updated)
 		bumpStat("memRejected", len(res.Rejections))
 		for _, rej := range res.Rejections {
@@ -607,12 +635,14 @@ func pushMemory(c *Client, sp *Space, projectDir string) error {
 		_ = c.SetProperties(sp.Id, pid, sp.owner("project"), props(sp, "project", map[string]any{
 			"memories": len(remote), "lastActivity": dateVal(time.Now())}))
 	}
+	// A file that was neither stored nor equals its record is still unsent.
+	// Marking it as synced would let the next pull replace it.
 	for id, l := range local {
-		if r, ok := remote[id]; ok {
-			ss.Records[id] = &SyncEntry{File: l.file, Hash: l.hash, RemoteUpdatedAt: recordFloat(r, "updatedAt")}
+		if r, ok := remote[id]; ok && (stored[id] || l.hash == memRecordHash(r)) {
+			ss.track(id, l.file, l.hash, recordFloat(r, "updatedAt"))
 		}
 	}
-	return ss.save()
+	return cmp.Or(pushErr, ss.save())
 }
 
 // refreshProjectCounts writes every project's memory count from the

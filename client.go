@@ -10,8 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/anyproto/any-agents/internal/pureengine"
 )
 
 const defaultRequestTimeout = 90 * time.Second
@@ -19,12 +22,21 @@ const defaultRequestTimeout = 90 * time.Second
 // Client is the thin HTTP layer over the local any server. Every method
 // maps 1:1 onto one route; shapes follow any's docs/03-api.md.
 type Client struct {
-	base string
-	hc   *http.Client
+	base              string
+	hc                *http.Client
+	ensuredLocalColls *sync.Map // "scope|spaceId|name" -> struct{}{}
+	readOnly          bool
 }
 
 func NewClient() *Client {
-	return &Client{base: "http://" + resolveAddr(), hc: &http.Client{Timeout: defaultRequestTimeout}}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	return &Client{
+		base:              "http://" + resolveAddr(),
+		hc:                &http.Client{Timeout: defaultRequestTimeout, Transport: tr},
+		ensuredLocalColls: &sync.Map{},
+	}
 }
 
 type apiError struct {
@@ -66,7 +78,30 @@ func transient(err error) bool {
 		(ae.Status == 401 && ae.Code == "auth.required")
 }
 
+func isReadOnlyAllowedRequest(method, path string) bool {
+	if method == "GET" {
+		return true
+	}
+	if method != "POST" {
+		return false
+	}
+	switch {
+	case path == "/v1/local/get",
+		path == "/v1/local/query",
+		strings.HasSuffix(path, "/query"),
+		strings.HasSuffix(path, "/aggregate"),
+		strings.HasSuffix(path, "/search"),
+		strings.HasSuffix(path, "/history/diff"):
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) do(method, path string, in, out any) error {
+	if c.readOnly && !isReadOnlyAllowedRequest(method, path) {
+		return fmt.Errorf("read-only client blocked %s %s", method, path)
+	}
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -133,10 +168,18 @@ func (c *Client) Account() (*Account, error) {
 	return &out, c.do("GET", "/v1/account", nil, &out)
 }
 
+// isLocalDisabled reports whether err is 409 local.disabled.
+func isLocalDisabled(err error) bool {
+	ae, ok := err.(*apiError)
+	return ok && (ae.Code == "local.disabled" || (ae.Status == 409 && strings.Contains(ae.Message, "local.disabled")))
+}
+
 type SpaceInfo struct {
 	Id                 string `json:"id"`
 	Name               string `json:"name"`
+	Author             string `json:"author,omitempty"`
 	SpaceType          string `json:"spaceType"`
+	Type               string `json:"type,omitempty"`
 	OwnRole            string `json:"ownRole"`
 	Status             string `json:"status"`
 	SpaceIndexObjectId string `json:"spaceIndexObjectId"`
@@ -209,6 +252,7 @@ type BundleEnsure struct {
 	Layout          map[string]any   `json:"layout,omitempty"`
 	Hidden          bool             `json:"hidden,omitempty"`
 	Collection      bool             `json:"collection,omitempty"`
+	Derived         bool             `json:"derived,omitempty"`
 	RootType        string           `json:"rootType,omitempty"`
 	RootCollections []string         `json:"rootCollections,omitempty"`
 	RootProperties  map[string]any   `json:"rootProperties,omitempty"`
@@ -315,20 +359,6 @@ func (c *Client) ListProperties(space, typeId string) ([]PropertyInfo, error) {
 	return out.Properties, c.do("GET", "/v1/spaces/"+seg(space)+"/types/"+seg(typeId)+"/properties", nil, &out)
 }
 
-func (c *Client) AddProperty(space, typeId string, d PropertyDraft) (string, error) {
-	var out struct {
-		PropId string `json:"propId"`
-	}
-	return out.PropId, c.do("POST", "/v1/spaces/"+seg(space)+"/types/"+seg(typeId)+"/properties", d, &out)
-}
-
-func (c *Client) AddCollectionProperty(space, collectionId string, d PropertyDraft) (string, error) {
-	var out struct {
-		PropId string `json:"propId"`
-	}
-	return out.PropId, c.do("POST", "/v1/spaces/"+seg(space)+"/collections/"+seg(collectionId)+"/properties", d, &out)
-}
-
 type PartDataset struct {
 	Id         string `json:"id"`
 	Key        string `json:"key"`
@@ -403,6 +433,14 @@ func (c *Client) SetProperties(space, objectId, ownerId string, patch map[string
 		map[string]any{"patch": patch}, nil)
 }
 
+// SetPropertiesWithResult writes values under one owner and returns the changeId/versionId.
+func (c *Client) SetPropertiesWithResult(space, objectId, ownerId string, patch map[string]any) (*WriteResult, error) {
+	var out WriteResult
+	err := c.do("POST", "/v1/spaces/"+seg(space)+"/properties/"+seg(objectId)+"/set/"+seg(ownerId),
+		map[string]any{"patch": patch}, &out)
+	return &out, err
+}
+
 // AttachCollection files an object under a collection (idempotent).
 func (c *Client) AttachCollection(space, objectId, collectionId string) error {
 	return c.do("POST", "/v1/spaces/"+seg(space)+"/properties/"+seg(objectId)+"/collections/"+seg(collectionId), nil, nil)
@@ -425,9 +463,10 @@ type Query struct {
 }
 
 type queryResult struct {
-	Records []map[string]any `json:"records"`
-	Total   int              `json:"total"`
-	HasNext bool             `json:"hasNext"`
+	Records    []map[string]any `json:"records"`
+	Total      int              `json:"total"`
+	HasNext    bool             `json:"hasNext"`
+	StoreEpoch string           `json:"storeEpoch,omitempty"`
 }
 
 // QueryObjects reads the cross-object collection (one row per object).
@@ -435,6 +474,38 @@ func (c *Client) QueryObjects(space string, q Query) ([]map[string]any, error) {
 	var out queryResult
 	err := c.do("POST", "/v1/spaces/"+seg(space)+"/objects/query", q, &out)
 	return out.Records, err
+}
+
+// QueryObjectsWithEpoch reads object rows and returns the server's storeEpoch for O(1) change checks (SA5).
+func (c *Client) QueryObjectsWithEpoch(space string, q Query) ([]map[string]any, string, bool, error) {
+	var out queryResult
+	err := c.do("POST", "/v1/spaces/"+seg(space)+"/objects/query", q, &out)
+	return out.Records, out.StoreEpoch, out.HasNext, err
+}
+
+// QueryObjectsAllWithEpoch pages through every matching object row and returns the latest storeEpoch.
+func (c *Client) QueryObjectsAllWithEpoch(space string, q Query) ([]map[string]any, string, error) {
+	const page = 1000
+	q.Limit, q.Offset = page, 0
+	var all []map[string]any
+	var epoch string
+	for {
+		var out queryResult
+		if err := c.do("POST", "/v1/spaces/"+seg(space)+"/objects/query", q, &out); err != nil {
+			return nil, "", err
+		}
+		if out.StoreEpoch != "" {
+			epoch = out.StoreEpoch
+		}
+		all = append(all, out.Records...)
+		if !out.HasNext && len(out.Records) < page {
+			return all, epoch, nil
+		}
+		if len(out.Records) == 0 {
+			return all, epoch, nil
+		}
+		q.Offset += len(out.Records)
+	}
 }
 
 // QueryObjectsAll pages through every matching object row.
@@ -472,7 +543,7 @@ func (c *Client) QueryWhole(space string, q Query) ([]map[string]any, error) {
 }
 
 func (c *Client) QueryRecordsAll(space, objectId, dataset string, filter map[string]any, sort []string) ([]map[string]any, error) {
-	const page = 500
+	const page = 1000
 	q := Query{ObjectId: objectId, Dataset: dataset, Filter: filter, Sort: sort, Limit: page}
 	var all []map[string]any
 	for {
@@ -503,12 +574,140 @@ type UpsertResult struct {
 		Code   string `json:"code"`
 		Reason string `json:"reason"`
 	} `json:"rejections"`
+
+	// Upsert fills these in itself, also when it returns an error: the ids
+	// the server confirmed, and why every other id that was not rejected is
+	// unconfirmed. A caller may only treat a confirmed record as synced.
+	Stored      map[string]bool  `json:"-"`
+	Unconfirmed map[string]error `json:"-"`
 }
 
+// errNotSent marks records that an earlier failure kept from being sent.
+var errNotSent = errors.New("not sent")
+
+const (
+	upsertMaxDocs  = 25
+	upsertMaxBytes = 256 * 1024
+)
+
+func isPayloadTooLarge(err error) bool {
+	if isCode(err, "request.too_large") {
+		return true
+	}
+	var ae *apiError
+	return errors.As(err, &ae) && ae.Status == http.StatusRequestEntityTooLarge
+}
+
+// mayBeStored reports whether the server has the record or could have it.
+// Only a missing or failed answer leaves that open.
+func (r *UpsertResult) mayBeStored(id string) bool {
+	err := r.Unconfirmed[id]
+	var ae *apiError
+	refused := errors.As(err, &ae) && ae.Status < http.StatusInternalServerError
+	return r.Stored[id] || (err != nil && !refused && !errors.Is(err, errNotSent))
+}
+
+// problem says why a record is not confirmed.
+func (r *UpsertResult) problem(id string) string {
+	switch err := r.Unconfirmed[id]; {
+	case isPayloadTooLarge(err):
+		return "over the server's size limit"
+	case errors.Is(err, errNotSent):
+		return "not sent, an earlier write failed"
+	case r.mayBeStored(id):
+		return "no confirmation, the server may have stored it: " + err.Error()
+	default:
+		return "refused: " + err.Error()
+	}
+}
+
+// Upsert writes records in batches the server accepts. A record over the
+// size limit does not hold back the others. Any other failure stops it.
 func (c *Client) Upsert(space, objectId, dataset string, records []UpsertRecord) (*UpsertResult, error) {
-	var out UpsertResult
-	body := map[string]any{"objectId": objectId, "dataset": dataset, "records": records, "traceIds": []string{"any-agents"}}
-	return &out, c.do("POST", "/v1/spaces/"+seg(space)+"/upsert", body, &out)
+	send := func(batch []UpsertRecord) (*UpsertResult, error) {
+		var out UpsertResult
+		body := map[string]any{"objectId": objectId, "dataset": dataset, "records": batch, "traceIds": []string{"any-agents"}}
+		return &out, c.do("POST", "/v1/spaces/"+seg(space)+"/upsert", body, &out)
+	}
+	if len(records) == 0 {
+		return send(records)
+	}
+	total := UpsertResult{Stored: map[string]bool{}, Unconfirmed: map[string]error{}}
+	merge := func(offset int, batch []UpsertRecord, res *UpsertResult) {
+		total.Created += res.Created
+		total.Updated += res.Updated
+		total.Skipped += res.Skipped
+		rejected := map[string]bool{}
+		for _, rej := range res.Rejections {
+			rejected[rej.Id] = true
+			rej.Index += offset
+			total.Rejections = append(total.Rejections, rej)
+		}
+		for _, rec := range batch {
+			if !rejected[rec.Id] {
+				total.Stored[rec.Id] = true
+			}
+		}
+	}
+	// stop reports the records of the failed request and all later ones.
+	stop := func(from, sent int, err error) (*UpsertResult, error) {
+		for i, rec := range records[from:] {
+			total.Unconfirmed[rec.Id] = errNotSent
+			if i < sent {
+				total.Unconfirmed[rec.Id] = err
+			}
+		}
+		return &total, err
+	}
+	var lastErr error
+	off := 0
+	for off < len(records) {
+		end := off
+		chunkBytes := 0
+		for end < len(records) && end-off < upsertMaxDocs {
+			b, err := json.Marshal(records[end])
+			recBytes := len(b)
+			if err != nil {
+				recBytes = 0
+			}
+			// Always include at least one record per chunk even if it exceeds upsertMaxBytes.
+			if end > off && chunkBytes+recBytes > upsertMaxBytes {
+				break
+			}
+			chunkBytes += recBytes
+			end++
+		}
+		chunkStart := off
+		chunk := records[off:end]
+		off = end
+		res, err := send(chunk)
+		if err == nil {
+			merge(chunkStart, chunk, res)
+			continue
+		}
+		if !isPayloadTooLarge(err) {
+			return stop(chunkStart, len(chunk), err)
+		}
+		if len(chunk) == 1 {
+			lastErr = err
+			total.Unconfirmed[chunk[0].Id] = err
+			continue
+		}
+		// Fall back per-record on HTTP 413 so one oversized entry cannot block sibling records.
+		for i, rec := range chunk {
+			rres, rerr := send([]UpsertRecord{rec})
+			if rerr != nil {
+				if !isPayloadTooLarge(rerr) {
+					return stop(chunkStart+i, 1, rerr)
+				}
+				lastErr = rerr
+				total.Unconfirmed[rec.Id] = rerr
+				continue
+			}
+			merge(chunkStart+i, []UpsertRecord{rec}, rres)
+		}
+	}
+	return &total, lastErr
 }
 
 type ModifyOp struct {
@@ -524,6 +723,9 @@ type ModifyRecord struct {
 }
 
 type ModifyResult struct {
+	VersionId  string   `json:"versionId,omitempty"`
+	ChangeId   string   `json:"changeId,omitempty"`
+	RecordIds  []string `json:"recordIds,omitempty"`
 	Rejections []struct {
 		Id     string `json:"id"`
 		Code   string `json:"code"`
@@ -560,18 +762,23 @@ func (c *Client) AggregateObjects(space string, pipeline []map[string]any) ([]ma
 // --- search ---
 
 type SearchHit struct {
-	Scope    string  `json:"scope"`
-	ObjectId string  `json:"objectId"`
-	Dataset  string  `json:"dataset"`
-	RecordId string  `json:"recordId"`
-	Data     string  `json:"data"`
-	Score    float64 `json:"score"`
+	companion string  // verified by local ranking for this question only
+	bothLegs  bool    // computed locally, never trusted from the wire
+	Scope     string  `json:"scope"`
+	ObjectId  string  `json:"objectId"`
+	Dataset   string  `json:"dataset"`
+	RecordId  string  `json:"recordId"`
+	Data      string  `json:"data"`
+	Score     float64 `json:"score"`
+	Match     string  `json:"match,omitempty"`
 }
 
 type SearchResult struct {
 	Hits         []SearchHit `json:"hits"`
 	Mode         string      `json:"mode"`
 	VectorStatus string      `json:"vectorStatus"`
+	// A filtered search ran out of index reads before filling its page.
+	Truncated bool `json:"truncated,omitempty"`
 	// ScoreScale is "unit" when hybrid content scores read 0–1; absent
 	// from a server that returns the raw RRF sum.
 	ScoreScale string `json:"scoreScale"`
@@ -585,9 +792,31 @@ const searchModeHybrid = "hybrid"
 // Search runs the space's hybrid search. Objects in any-ui's bin are
 // left out, as every listing leaves them out.
 func (c *Client) Search(space, query string, limit int) (*SearchResult, error) {
+	return c.SearchFiltered(space, query, limit, nil)
+}
+
+// SearchFiltered runs hybrid search with an optional extra filter AND-ed with bin exclusion.
+func (c *Client) SearchFiltered(space, query string, limit int, extraFilter map[string]any) (*SearchResult, error) {
+	return c.SearchMode(space, query, searchModeHybrid, limit, extraFilter)
+}
+
+// searchModeVector is the mode of a reply that ran the vector leg alone. Its scores are
+// raw cosine similarities, the only absolute relevance figure the server returns: a
+// hybrid reply's unit score is the reciprocal-rank sum divided by its maximum, so the
+// first hit reads 1.0 whether or not anything in the space is about the query.
+const searchModeVector = "vector"
+
+// searchModeFTS runs the full-text leg alone without re-embedding the query.
+const searchModeFTS = "fts"
+
+// SearchMode runs one search mode with an optional extra filter AND-ed with bin exclusion.
+func (c *Client) SearchMode(space, query, mode string, limit int, extraFilter map[string]any) (*SearchResult, error) {
 	var out SearchResult
-	body := map[string]any{"query": query, "limit": limit, "maxData": 700,
-		"filter": map[string]any{"any.collections": map[string]any{"$nin": []string{"bin"}}}}
+	filter := map[string]any{"any.collections": map[string]any{"$nin": []string{"bin"}}}
+	if extraFilter != nil {
+		filter = map[string]any{"$and": []any{filter, extraFilter}}
+	}
+	body := map[string]any{"query": query, "mode": mode, "limit": limit, "maxData": 700, "filter": filter}
 	return &out, c.do("POST", "/v1/spaces/"+seg(space)+"/search", body, &out)
 }
 
@@ -776,4 +1005,199 @@ func (c *Client) ChatSend(space, objectId, text string, agent map[string]any, at
 // ChatReact toggles my reaction with emoji on a chat message.
 func (c *Client) ChatReact(space, objectId, msgId, emoji string) error {
 	return c.do("POST", "/v1/spaces/"+seg(space)+"/objects/"+seg(objectId)+"/chat/messages/"+seg(msgId)+"/reactions/"+seg(emoji), nil, nil)
+}
+
+// --- /history (SA5) ---
+
+func (c *Client) ObjectHistory(space, objectId string, limit int) (*pureengine.WireHistoryList, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var out pureengine.WireHistoryList
+	err := c.do("GET", fmt.Sprintf("/v1/spaces/%s/objects/%s/history?limit=%d", seg(space), seg(objectId), limit), nil, &out)
+	return &out, err
+}
+
+func (c *Client) ObjectHistoryDiff(space, objectId, version string) (*pureengine.WireHistoryDiff, error) {
+	var out pureengine.WireHistoryDiff
+	err := c.do("GET", fmt.Sprintf("/v1/spaces/%s/objects/%s/history/diff?version=%s", seg(space), seg(objectId), url.QueryEscape(version)), nil, &out)
+	return &out, err
+}
+
+func (c *Client) ObjectHistoryViewAt(space, objectId, version string) (*pureengine.WireViewAt, error) {
+	var out pureengine.WireViewAt
+	err := c.do("GET", fmt.Sprintf("/v1/spaces/%s/objects/%s/history/%s", seg(space), seg(objectId), seg(version)), nil, &out)
+	return &out, err
+}
+
+// --- /v1/local (device-local store) ---
+
+type localCollRef struct {
+	Scope   string `json:"scope"`
+	SpaceId string `json:"spaceId,omitempty"`
+	Name    string `json:"name"`
+}
+
+func (c *Client) LocalEnsureCollection(scope, spaceId, name string, indexes []map[string]any) error {
+	if c.readOnly {
+		return nil
+	}
+	cacheKey := scope + "|" + spaceId + "|" + name
+	if len(indexes) == 0 && c.ensuredLocalColls != nil {
+		if _, ok := c.ensuredLocalColls.Load(cacheKey); ok {
+			return nil
+		}
+	}
+	body := map[string]any{
+		"scope": scope,
+		"name":  name,
+	}
+	if spaceId != "" {
+		body["spaceId"] = spaceId
+	}
+	if len(indexes) > 0 {
+		body["indexes"] = indexes
+	}
+	err := c.do("PUT", "/v1/local/collections", body, nil)
+	if err == nil && len(indexes) == 0 && c.ensuredLocalColls != nil {
+		c.ensuredLocalColls.Store(cacheKey, struct{}{})
+	}
+	return err
+}
+
+func (c *Client) LocalGet(scope, spaceId, name, id string) (map[string]any, bool, error) {
+	var out struct {
+		Record map[string]any `json:"record"`
+		Doc    map[string]any `json:"doc"`
+	}
+	err := c.do("POST", "/v1/local/get", map[string]any{
+		"coll": localCollRef{Scope: scope, SpaceId: spaceId, Name: name},
+		"id":   id,
+	}, &out)
+	if err != nil {
+		if isCode(err, "local.not_found") || isCode(err, "object.not_found") || isCode(err, "not_found") {
+			return nil, false, nil
+		}
+		if ae, ok := err.(*apiError); ok && ae.Status == 404 {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if out.Record != nil {
+		return out.Record, true, nil
+	}
+	if out.Doc != nil {
+		return out.Doc, true, nil
+	}
+	return nil, false, nil
+}
+
+const (
+	localUpsertMaxDocs  = 25
+	localUpsertMaxBytes = 256 * 1024
+)
+
+func (c *Client) LocalUpsert(scope, spaceId, name string, docs []map[string]any) error {
+	if c.readOnly || len(docs) == 0 {
+		return nil
+	}
+	coll := localCollRef{Scope: scope, SpaceId: spaceId, Name: name}
+	send := func(batch []map[string]any) error {
+		return c.do("POST", "/v1/local/upsert", map[string]any{
+			"coll": coll,
+			"docs": batch,
+		}, nil)
+	}
+	var lastErr error
+	off := 0
+	for off < len(docs) {
+		end := off
+		chunkBytes := 0
+		for end < len(docs) && end-off < localUpsertMaxDocs {
+			b, err := json.Marshal(docs[end])
+			docBytes := len(b)
+			if err != nil {
+				docBytes = 0
+			}
+			// Always include at least one doc per chunk even if it exceeds localUpsertMaxBytes.
+			if end > off && chunkBytes+docBytes > localUpsertMaxBytes {
+				break
+			}
+			chunkBytes += docBytes
+			end++
+		}
+		chunk := docs[off:end]
+		off = end
+		err := send(chunk)
+		if err == nil {
+			continue
+		}
+		if isLocalDisabled(err) {
+			return err
+		}
+		if len(chunk) == 1 {
+			lastErr = err
+			continue
+		}
+		// Fall back per-doc so one oversized/invalid legacy object cannot block sibling cache entries.
+		for _, doc := range chunk {
+			if derr := send([]map[string]any{doc}); derr != nil {
+				if isLocalDisabled(derr) {
+					return derr
+				}
+				lastErr = derr
+			}
+		}
+	}
+	return lastErr
+}
+
+func (c *Client) LocalQuery(scope, spaceId, name string, filter map[string]any, limit, offset int) ([]map[string]any, bool, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	body := map[string]any{
+		"coll":   localCollRef{Scope: scope, SpaceId: spaceId, Name: name},
+		"limit":  limit,
+		"offset": offset,
+	}
+	if filter != nil {
+		body["filter"] = filter
+	}
+	var out queryResult
+	if err := c.do("POST", "/v1/local/query", body, &out); err != nil {
+		if ae, ok := err.(*apiError); ok && ae.Status == 404 {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return out.Records, out.HasNext, nil
+}
+
+func (c *Client) LocalQueryAll(scope, spaceId, name string, filter map[string]any) ([]map[string]any, error) {
+	const page = 1000
+	var all []map[string]any
+	offset := 0
+	for {
+		rows, hasNext, err := c.LocalQuery(scope, spaceId, name, filter, page, offset)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
+		// any v0.7.3 omits hasNext on /v1/local/query; keep paging while full pages arrive.
+		if len(rows) == 0 || (!hasNext && len(rows) < page) {
+			return all, nil
+		}
+		offset += len(rows)
+	}
+}
+
+func (c *Client) LocalDelete(scope, spaceId, name string, ids []string) error {
+	if c.readOnly || len(ids) == 0 {
+		return nil
+	}
+	return c.do("POST", "/v1/local/delete", map[string]any{
+		"coll": localCollRef{Scope: scope, SpaceId: spaceId, Name: name},
+		"ids":  ids,
+	}, nil)
 }

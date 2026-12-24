@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -11,7 +12,8 @@ import (
 
 const usage = `any-agents — shared context for coding agents, backed by any spaces
 
-  install [--tool claude|codex|antigravity] [--create-space]     resolve or create the private space + bundles, copy the binary, merge the tool's hooks
+  install [--tool claude|codex|antigravity|all] [--all] [--dry-run] [--keep-multimem|--retire-multimem] [--create-space] [--addr HOST:PORT]
+  uninstall [--tool claude|codex|antigravity|all] [--all] [--dry-run]   remove any-connect hooks/MCP and restore retired entries
   status | version             show state / versions
   pull [dir] [--allow-deletions]   mirror memories + config down     (session-start hook)
   push [dir]                   mirror memories + config up            (session-end / post-tool hooks)
@@ -34,7 +36,10 @@ const usage = `any-agents — shared context for coding agents, backed by any sp
   project list | show <scope> [--space S]      machine list
   linear list [--all] | show <KEY> | sync [KEY…]      Linear issue objects (enriched via linctl)
   stats [project] [--global] [--days N]     feedback <text> [--kind K] [--ref ID]     gc [--apply]     eval [--golden FILE]
-  hook [--tool T] session-start|session-end|post-tool|prompt|stop
+  hook [--tool T] session-start|session-end|post-tool|prompt|stop|compact|child-start
+  any-connect bind --space S [--project P] [--alias REPO,…] [--confirm-local]
+  any-connect seat [--reach equal|wider|narrowed_pending_isolation] [--transcript full|metadata-only] [--repo-transcript REPO=MODE] [--show]
+  any-connect context|search|read|record|ask|mcp|review
 
 Ids accept an object id or an any://o/<space>/<id> link; a link names its space.
 Aliases: save = doc add · prompt = task · scratch append|show = session note|show
@@ -50,6 +55,8 @@ func main() {
 	switch os.Args[1] {
 	case "install":
 		cmdInstall(args)
+	case "uninstall":
+		cmdUninstall(args)
 	case "status":
 		cmdStatus()
 	case "version":
@@ -97,6 +104,22 @@ func main() {
 		cmdGC(args)
 	case "eval":
 		cmdEval(args)
+	case "bind":
+		cmdConnectBind(args)
+	case "seat":
+		cmdConnectSeat(args)
+	case "mcp":
+		cmdMCP(args)
+	case "review":
+		cmdReview(args)
+	case "context":
+		cmdConnectContext(args)
+	case "read":
+		cmdConnectRead(args)
+	case "record":
+		cmdConnectRecord(args)
+	case "ask":
+		cmdConnectAsk(args)
 	case "hook":
 		fs, pos := parseArgs("hook", args, func(fs *flag.FlagSet) {
 			fs.String("tool", "", "the harness that fired the hook (default: $ANY_AGENTS_TOOL, claude)")
@@ -119,6 +142,10 @@ func main() {
 			hookPrompt(tool)
 		case "stop":
 			hookStop(tool)
+		case "compact":
+			hookCompact(tool)
+		case "child-start":
+			hookChildStart(tool)
 		default:
 			fatal(fmt.Errorf("unknown hook %q", pos[0]))
 		}
@@ -130,110 +157,107 @@ func main() {
 
 func cmdInstall(args []string) {
 	fs, _ := parseArgs("install", args, func(fs *flag.FlagSet) {
-		fs.String("tool", "", "install hooks for this harness (claude, codex or antigravity)")
+		fs.String("tool", "", "install hooks and MCP for this harness (claude, codex, antigravity, or all)")
+		fs.Bool("all", false, "install for claude, codex, and antigravity")
+		fs.Bool("dry-run", false, "print the install plan and run preflight verification without modifying files")
+		fs.Bool("keep-multimem", true, "keep Multimem hooks/MCP/plugin/skill active (default)")
+		fs.Bool("retire-multimem", false, "retire existing Multimem hooks/MCP/plugin/skill into a reversible receipt")
 		fs.Bool("create-space", false, "create the private space when this account does not have it yet")
 		fs.String("addr", "", "pin the any server's address (host:port) for every later call; auto returns to discovery")
 	})
-	if name := fs.Lookup("tool").Value.String(); name != "" {
-		_ = os.Setenv("ANY_AGENTS_TOOL", name)
-	}
-	tool := currentTool()
-	st, err := loadState()
-	if err != nil {
-		fatal(err)
-	}
-	// The address this install uses is pinned, in a file only the
-	// installer writes: hooks and CLI calls from a desktop launch do not
-	// inherit the installer's environment, and a pin outlives outages.
+	selectedTools := resolveInstallTools(fs.Lookup("tool").Value.String(), fs.Lookup("all").Value.String() == "true")
+	dryRun := fs.Lookup("dry-run").Value.String() == "true"
+	keepMultimem := fs.Lookup("keep-multimem").Value.String() == "true" && fs.Lookup("retire-multimem").Value.String() != "true"
+	createSpace := fs.Lookup("create-space").Value.String() == "true"
 	addrFlag := fs.Lookup("addr").Value.String()
-	switch env := os.Getenv("ANY_AGENTS_ADDR"); {
-	case addrFlag == "auto":
-		if err := clearPin(); err != nil {
-			fatal(err)
-		}
-		st.Addr = ""
-	case addrFlag != "":
-		if err := writePin(addrFlag); err != nil {
-			fatal(err)
-		}
-		st.Addr = ""
-	case env != "":
-		if err := writePin(env); err != nil {
-			fatal(err)
-		}
-		st.Addr = ""
-	case st.Addr != "": // a 0.3.0 pin moves to the pin file
-		if err := writePin(st.Addr); err != nil {
-			fatal(err)
-		}
-		st.Addr = ""
-	}
-	if err := st.save(); err != nil {
+
+	if err := runConnectInstall(selectedTools, installOptions{
+		DryRun:       dryRun,
+		KeepMultimem: keepMultimem,
+		CreateSpace:  createSpace,
+		AddrFlag:     addrFlag,
+	}); err != nil {
 		fatal(err)
-	}
-	c := NewClient()
-	if err := c.Health(); err != nil {
-		hint := "the Any desktop app or `any run` serves it; when it listens elsewhere pass --addr host:port (the address is in the data dir's server.addr, `cat ~/.any/*/server.addr`)"
-		if resolvedAddrSource == "pinned by install" {
-			hint = "this address is pinned by a previous install; pass --addr host:port to change it or --addr auto to discover the running server"
-		}
-		fatal(fmt.Errorf("any server not reachable at %s — %s", c.base, hint))
-	}
-	for _, sp := range st.Spaces {
-		sp.SetupVersion = 0 // force a full ensure everywhere, Collab included
-	}
-	if err := ensureSetup(c, st, fs.Lookup("create-space").Value.String() == "true"); err != nil {
-		fatal(err)
-	}
-	bin, err := installBinary()
-	if err != nil {
-		fatal(err)
-	}
-	if err := installHooks(tool, bin); err != nil {
-		fatal(err)
-	}
-	sp := st.private()
-	if err := renderStatusPage(c, sp); err != nil {
-		fmt.Fprintf(os.Stderr, "any-agents: status page: %v\n", err)
-	}
-	fmt.Printf("installed\n  server   %s (%s)\n", strings.TrimPrefix(c.base, "http://"), resolvedAddrSource)
-	fmt.Printf("  space    %s (%s)\n  app      %s\n  machine  %s\n  binary   %s\n  hooks    merged into %s\n",
-		sp.Name, sp.Id, globalLink(sp.Id, sp.owner("app")), globalLink(sp.Id, sp.MachineObjectId), bin, tool.HookFile())
-	if tool.Name() == "codex" {
-		fmt.Println("  next     review the five any-agents commands in Codex /hooks")
-	}
-	if !sp.has("collab") {
-		fmt.Println("  collabs  off (the server reserves the chat module)")
 	}
 }
 
 // installBinary copies the running executable to a stable location so
-// hooks keep working when the build tree moves.
+// hooks keep working when the build tree moves. It installs both
+// any-connect and any-agents in the same bin dir, backing up any prior
+// differing any-agents binary once so uninstall can restore it cleanly.
 func installBinary() (string, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
 	home, _ := os.UserHomeDir()
-	dst := filepath.Join(home, ".local", "bin", "any-agents")
-	if h := os.Getenv("ANY_AGENTS_HOME"); h != "" {
-		dst = filepath.Join(h, "bin", "any-agents")
+	h := os.Getenv("ANY_AGENTS_HOME")
+	dst := filepath.Join(home, ".local", "bin", "any-connect")
+	if h != "" {
+		dst = filepath.Join(h, "bin", "any-connect")
 	}
-	if self == dst {
-		return dst, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return "", err
-	}
+	compatDst := filepath.Join(filepath.Dir(dst), "any-agents")
 	data, err := os.ReadFile(self)
 	if err != nil {
 		return "", err
 	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", err
 	}
-	return dst, os.Rename(tmp, dst)
+	if self != dst {
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o755); err != nil {
+			return "", err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			return "", err
+		}
+	}
+	if self != compatDst {
+		if prev, rerr := os.ReadFile(compatDst); rerr == nil && !bytes.Equal(prev, data) {
+			backup := filepath.Join(stateDir(), "retired", "bin", "any-agents")
+			if _, serr := os.Stat(backup); os.IsNotExist(serr) {
+				if err := os.MkdirAll(filepath.Dir(backup), 0o700); err != nil {
+					return "", err
+				}
+				if err := os.WriteFile(backup, prev, 0o755); err != nil {
+					return "", err
+				}
+			}
+		}
+		tmp := compatDst + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o755); err != nil {
+			return "", err
+		}
+		if err := os.Rename(tmp, compatDst); err != nil {
+			return "", err
+		}
+	}
+	return dst, nil
+}
+
+func restoreLegacyBinary() error {
+	backup := filepath.Join(stateDir(), "retired", "bin", "any-agents")
+	prev, err := os.ReadFile(backup)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dst := filepath.Join(filepath.Dir(plannedBinaryPath()), "any-agents")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, prev, 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	_ = os.Remove(backup)
+	return nil
 }
 
 func cmdStatus() {
@@ -401,4 +425,228 @@ func oneLine(s string) string {
 		out = append(out, r)
 	}
 	return string(out)
+}
+
+func cmdConnectContext(args []string) {
+	fs, _ := parseArgs("context", args, func(fs *flag.FlagSet) {
+		fs.String("scope", "", "private | project | all")
+		fs.String("session", "", "optional session token")
+		fs.Int("max-items", 0, "optional digest item cap (0 = default)")
+		fs.Int("budget-tokens", 0, "optional digest token budget (0 = default)")
+		spaceFlag(fs)
+	})
+	c := NewClient()
+	st := mustSetup(c)
+	caller, err := ValidateCaller(c, fs.Lookup("session").Value.String(), nil)
+	if err != nil {
+		fatal(err)
+	}
+	maxItems := 0
+	_, _ = fmt.Sscanf(fs.Lookup("max-items").Value.String(), "%d", &maxItems)
+	budgetTokens := 0
+	_, _ = fmt.Sscanf(fs.Lookup("budget-tokens").Value.String(), "%d", &budgetTokens)
+	cwd, _ := os.Getwd()
+	res, err := ConnectContext(c, st, caller, ContextArgs{
+		Scope:        fs.Lookup("scope").Value.String(),
+		Space:        fs.Lookup("space").Value.String(),
+		Cwd:          cwd,
+		Session:      fs.Lookup("session").Value.String(),
+		MaxItems:     maxItems,
+		BudgetTokens: budgetTokens,
+	})
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Print(res.Text)
+}
+
+func cmdConnectRead(args []string) {
+	fs, pos := parseArgs("read", args, func(fs *flag.FlagSet) {
+		fs.String("section", "", "optional markdown section heading")
+		fs.Int("max-tokens", 1500, "token cap")
+		fs.String("session", "", "optional session token")
+	})
+	if len(pos) < 1 {
+		fatal(fmt.Errorf("read <space/object[@version]>"))
+	}
+	c := NewClient()
+	st := mustSetup(c)
+	caller, err := ValidateCaller(c, fs.Lookup("session").Value.String(), nil)
+	if err != nil {
+		fatal(err)
+	}
+	res, err := ConnectRead(c, st, caller, ReadArgs{
+		Ref:       pos[0],
+		Section:   fs.Lookup("section").Value.String(),
+		MaxTokens: atoi(fs.Lookup("max-tokens").Value.String()),
+		Session:   fs.Lookup("session").Value.String(),
+	})
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Print(res.Text)
+}
+
+func cmdConnectRecord(args []string) {
+	fs, pos := parseArgs("record", args, func(fs *flag.FlagSet) {
+		fs.String("kind", "", "decision | learning | session | doc | task | <bundleId>")
+		fs.String("title", "", "title")
+		fs.String("summary", "", "short summary")
+		fs.String("body", "", "markdown body")
+		fs.String("scope", "private", "private | project")
+		fs.String("key", "", "optional subject key")
+		fs.String("ref", "", "optional reference to update")
+		fs.String("fields", "", "JSON object of kind-specific fields")
+		fs.String("session", "", "optional session token")
+		spaceFlag(fs)
+	})
+	kind := fs.Lookup("kind").Value.String()
+	if kind == "" && len(pos) > 0 {
+		kind = pos[0]
+	}
+	var fields map[string]any
+	if raw := strings.TrimSpace(fs.Lookup("fields").Value.String()); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+			fatal(fmt.Errorf("invalid --fields JSON: %w", err))
+		}
+	}
+	c := NewClient()
+	st := mustSetup(c)
+	caller, err := ValidateCaller(c, fs.Lookup("session").Value.String(), nil)
+	if err != nil {
+		fatal(err)
+	}
+	cwd, _ := os.Getwd()
+	res, err := ConnectRecord(c, st, caller, RecordArgs{
+		Kind:    kind,
+		Title:   fs.Lookup("title").Value.String(),
+		Summary: fs.Lookup("summary").Value.String(),
+		Body:    fs.Lookup("body").Value.String(),
+		Scope:   fs.Lookup("scope").Value.String(),
+		Space:   fs.Lookup("space").Value.String(),
+		Key:     fs.Lookup("key").Value.String(),
+		Ref:     fs.Lookup("ref").Value.String(),
+		Cwd:     cwd,
+		Fields:  fields,
+		Session: fs.Lookup("session").Value.String(),
+	})
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Printf("%s\nref: %s\nstatus: %s\n", res.Receipt, res.Ref, res.Status)
+}
+
+func cmdConnectAsk(args []string) {
+	fs, pos := parseArgs("ask", args, func(fs *flag.FlagSet) {
+		fs.String("use", "snapshot", "snapshot | current")
+		fs.String("session", "", "optional session token")
+	})
+	if len(pos) < 1 {
+		fatal(fmt.Errorf("ask <question>"))
+	}
+	c := NewClient()
+	st := mustSetup(c)
+	caller, err := ValidateCaller(c, fs.Lookup("session").Value.String(), nil)
+	if err != nil {
+		fatal(err)
+	}
+	res, err := ConnectAsk(c, st, caller, AskArgs{
+		Question: strings.Join(pos, " "),
+		Use:      fs.Lookup("use").Value.String(),
+		Session:  fs.Lookup("session").Value.String(),
+	})
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Println(res.Answer)
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			*s = append(*s, t)
+		}
+	}
+	return nil
+}
+
+func cmdConnectBind(args []string) {
+	var aliases stringSliceFlag
+	fs, pos := parseArgs("bind", args, func(fs *flag.FlagSet) {
+		spaceFlag(fs)
+		fs.String("project", "", "project scope key (default: canonical repo display name)")
+		fs.Var(&aliases, "alias", "additional canonical repo ID or URL alias (repeatable or comma-separated)")
+		fs.Bool("confirm-local", true, "also store personal routing confirmation in /v1/local on this device")
+	})
+	spaceVal := strings.TrimSpace(fs.Lookup("space").Value.String())
+	if spaceVal == "" {
+		fatal(fmt.Errorf("usage: any-connect bind --space <project-space> [--project <key>] [--alias <repo>...]"))
+	}
+	c := NewClient()
+	st := mustSetup(c)
+	sp, err := st.pick(spaceVal)
+	if err != nil {
+		fatal(err)
+	}
+	dir := projectDirArg(pos)
+	confirmLocal := fs.Lookup("confirm-local").Value.String() == "true"
+	route, err := BindProjectRepoWithKey(c, st, sp, dir, fs.Lookup("project").Value.String(), aliases, confirmLocal)
+	if err != nil {
+		fatal(err)
+	}
+	fmt.Printf("bound %s -> %s (%s/%s, term %s, rev %s)\n",
+		route.CanonicalRepoID, route.Space.Name, route.Space.Id, route.ProjectID, route.OwnerTerm, route.BindingRevision)
+}
+
+func cmdConnectSeat(args []string) {
+	var repoModes stringSliceFlag
+	fs, _ := parseArgs("seat", args, func(fs *flag.FlagSet) {
+		fs.String("reach", "", "seat reach: equal | wider | narrowed_pending_isolation | unknown")
+		fs.String("transcript", "", "global transcript mode: full | metadata-only")
+		fs.String("seat-id", "", "explicit seat identifier")
+		fs.Var(&repoModes, "repo-transcript", "per-repo transcript override as <repo>=<full|metadata-only>")
+		fs.Bool("show", false, "print effective seat config")
+	})
+	cfg := loadConnectConfig()
+	changed := false
+	if r := strings.TrimSpace(fs.Lookup("reach").Value.String()); r != "" {
+		switch r {
+		case seatReachEqual, seatReachWider, seatReachNarrowedPending, seatReachUnknown:
+			cfg.SeatReach = r
+			changed = true
+		default:
+			fatal(fmt.Errorf("invalid --reach %q (want equal|wider|narrowed_pending_isolation|unknown)", r))
+		}
+	}
+	if tm := strings.TrimSpace(fs.Lookup("transcript").Value.String()); tm != "" {
+		switch tm {
+		case transcriptModeFull, transcriptModeMeta:
+			cfg.TranscriptMode = tm
+			changed = true
+		default:
+			fatal(fmt.Errorf("invalid --transcript %q (want full|metadata-only)", tm))
+		}
+	}
+	if sid := strings.TrimSpace(fs.Lookup("seat-id").Value.String()); sid != "" {
+		cfg.SeatID = sid
+		changed = true
+	}
+	for _, entry := range repoModes {
+		repoRaw, mode, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(repoRaw) == "" || (mode != transcriptModeFull && mode != transcriptModeMeta) {
+			fatal(fmt.Errorf("invalid --repo-transcript %q (want <repo>=full|metadata-only)", entry))
+		}
+		cfg.RepoTranscriptModes[normalizeRepoIDInput(repoRaw)] = mode
+		changed = true
+	}
+	if changed {
+		if err := saveConnectConfig(cfg); err != nil {
+			fatal(err)
+		}
+	}
+	b, _ := json.MarshalIndent(cfg, "", "  ")
+	fmt.Println(string(b))
 }
